@@ -79,6 +79,33 @@ func (a *App) palette(base ui.Theme) palette {
 	return colors
 }
 
+// mixColorPremul blends two colors with premultiplied alpha so fading from
+// transparent preserves the target hue without darkening mid-transition.
+func mixColorPremul(a, b ui.Color, t float32) ui.Color {
+	t = max(0, min(t, 1))
+	if t <= 0 {
+		return a
+	}
+	if t >= 1 {
+		return b
+	}
+	aa, ba := float32(a.A)/255, float32(b.A)/255
+	alpha := aa + (ba-aa)*t
+	if alpha <= 0 {
+		return ui.Transparent
+	}
+	ch := func(x, y uint8) uint8 {
+		v := (float32(x)*aa*(1-t) + float32(y)*ba*t) / alpha
+		return uint8(max(0, min(255, v+0.5)))
+	}
+	return ui.Color{
+		R: ch(a.R, b.R),
+		G: ch(a.G, b.G),
+		B: ch(a.B, b.B),
+		A: uint8(max(0, min(255, alpha*255+0.5))),
+	}
+}
+
 // TooltipBase retains native focus and accessibility behavior without the
 // styled widget's extra font size, drop shadow or non-palette colors.
 func tooltip(c *ui.Context, anchor ui.Element, text string) {

@@ -39,9 +39,6 @@ func main() {
 			Content:       ui.View(screen.View),
 		})
 		startUpdateChecks(window, screen)
-		if err := startRuntimeSetup(window, screen); err != nil {
-			log.Fatal(err)
-		}
 		if err := startDownloads(window, screen); err != nil {
 			log.Fatal(err)
 		}
@@ -49,7 +46,11 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err := startLaunches(window, screen, backgrounds.observeGames); err != nil {
+		launchCtrl, err := startLaunches(window, screen, backgrounds.observeGames)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := startRuntimeSetup(window, screen, func() { go launchCtrl.probeAutomationRuntime() }); err != nil {
 			log.Fatal(err)
 		}
 	})

@@ -24,19 +24,20 @@ type runtimeSetup struct {
 	screen    *app.App
 	ctx       context.Context
 	resources string
+	onReady   func()
 	cancel    context.CancelFunc
 	state     app.RuntimeState
 }
 
 var errRosettaUnavailable = errors.New("Rosetta 尚不可用")
 
-func startRuntimeSetup(window *mygo.Window, screen *app.App) error {
+func startRuntimeSetup(window *mygo.Window, screen *app.App, onReady func()) error {
 	resources, err := mygo.App.Path(mygo.PathResources)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &runtimeSetup{window: window, screen: screen, ctx: ctx, resources: resources}
+	r := &runtimeSetup{window: window, screen: screen, ctx: ctx, resources: resources, onReady: onReady}
 	window.OnClosed(cancel)
 	window.OnFocus(func() {
 		if r.cancel == nil && r.state.Stage == "rosetta" {
@@ -118,6 +119,9 @@ func (r *runtimeSetup) start() {
 				r.publish(app.RuntimeState{Stage: "failed", Error: err.Error()})
 			default:
 				r.publish(app.RuntimeState{Stage: "ready", ID: installed.ID()})
+				if r.onReady != nil {
+					r.onReady()
+				}
 			}
 		})
 	}()

@@ -79,7 +79,8 @@ func (a *App) channelSelector(c *ui.Context) {
 
 func (a *App) downloadDetails(c *ui.Context) {
 	t := c.Theme()
-	s := a.downloads[a.selectedGame()]
+	game := a.selectedGame()
+	s := a.downloads[game]
 	status := ""
 	switch s.Stage {
 	case "loading-record":
@@ -116,43 +117,66 @@ func (a *App) downloadDetails(c *ui.Context) {
 			status = "更新已暂停"
 		}
 	}
-	if s.Error != "" || s.Stage == "failed" {
-		label := "下载失败"
-		if s.Updating {
-			label = "更新失败，当前版本已保留"
-		}
-		failure := ui.Text(c, label).FontSize(fontBody).TextColor(t.Danger)
-		tooltip(c, failure, s.Error)
-	} else if status != "" {
-		ui.Text(c, status).FontSize(fontBody)
+	hasError := s.Error != "" || s.Stage == "failed"
+	hasStatus := !hasError && status != ""
+	hasReady := s.Stage == "ready"
+	hasProgress := (s.Stage == "downloading" || s.Stage == "extracting" || s.Stage == "verifying" || s.Stage == "paused" || s.Stage == "pausing") && s.TotalBytes > 0
+	if !hasError && !hasStatus && !hasReady && !hasProgress {
+		return
 	}
-	switch s.Stage {
-	case "ready":
-		if s.Updating {
-			mode := "完整更新"
-			if s.Differential {
-				mode = "差分更新"
-			}
-			ui.Text(c, mode).FontSize(fontSmall).TextColor(t.TextMuted)
-		}
-		ui.Row(c).FillWidth().Gap(16).Children(func() {
-			ui.Text(c, "下载 "+formatBytes(s.TotalBytes)).FontSize(fontSmall).TextColor(t.TextMuted)
-			ui.Text(c, "所需空间 "+formatBytes(s.RequiredBytes)).FontSize(fontSmall).TextColor(t.TextMuted)
-		})
-	case "downloading", "extracting", "verifying", "paused", "pausing":
-		if s.TotalBytes > 0 {
-			ratio := max(0, min(1, float64(s.DoneBytes)/float64(s.TotalBytes)))
-			ui.Progress(c.Key("download-progress"), ratio).FillWidth().Label(status)
-			ui.Row(c).FillWidth().Gap(16).Children(func() {
-				ui.Text(c, fmt.Sprintf("%.1f%%", ratio*100)).FontSize(fontSmall).TextColor(t.TextMuted)
-				ui.Text(c, "剩余 "+formatBytes(max(0, s.TotalBytes-s.DoneBytes))).FontSize(fontSmall).TextColor(t.TextMuted)
-				ui.Spacer(c)
-				if s.Stage == "downloading" && s.BytesPerSecond > 0 {
-					ui.Text(c, formatBytes(int64(s.BytesPerSecond))+"/s").FontSize(fontSmall).TextColor(t.TextMuted)
+
+	details := ui.Column(c.Key("download-details-" + game)).FillWidth().Gap(0).
+		Transition(cardBlockTransition(c))
+	mounted := ui.Local(details, "mounted", func() bool { return false })
+	wasMounted := *mounted
+	details.Children(func() {
+		cardRevealRow(c, details, wasMounted, "download-status-"+game, hasError || hasStatus, 0, 0, false, func() {
+			if hasError {
+				label := "下载失败"
+				if s.Updating {
+					label = "更新失败，当前版本已保留"
 				}
-			})
+				failure := ui.Text(c, label).FontSize(fontBody).TextColor(t.Danger)
+				tooltip(c, failure, s.Error)
+			} else if hasStatus {
+				ui.Text(c, status).FontSize(fontBody)
+			}
+		})
+		topGap := float32(0)
+		if hasError || hasStatus {
+			topGap = 12
 		}
-	}
+		cardRevealRow(c, details, wasMounted, "download-ready-"+game, hasReady, topGap, 0, false, func() {
+			ui.Column(c).FillWidth().Gap(8).Children(func() {
+				if s.Updating {
+					mode := "完整更新"
+					if s.Differential {
+						mode = "差分更新"
+					}
+					ui.Text(c, mode).FontSize(fontSmall).TextColor(t.TextMuted)
+				}
+				ui.Row(c).FillWidth().Gap(16).Children(func() {
+					ui.Text(c, "下载 "+formatBytes(s.TotalBytes)).FontSize(fontSmall).TextColor(t.TextMuted)
+					ui.Text(c, "所需空间 "+formatBytes(s.RequiredBytes)).FontSize(fontSmall).TextColor(t.TextMuted)
+				})
+			})
+		})
+		cardRevealRow(c, details, wasMounted, "download-progress-block-"+game, hasProgress, topGap, 0, false, func() {
+			ui.Column(c).FillWidth().Gap(8).Children(func() {
+				ratio := max(0, min(1, float64(s.DoneBytes)/float64(s.TotalBytes)))
+				ui.Progress(c.Key("download-progress"), ratio).FillWidth().Label(status)
+				ui.Row(c).FillWidth().Gap(16).Children(func() {
+					ui.Text(c, fmt.Sprintf("%.1f%%", ratio*100)).FontSize(fontSmall).TextColor(t.TextMuted)
+					ui.Text(c, "剩余 "+formatBytes(max(0, s.TotalBytes-s.DoneBytes))).FontSize(fontSmall).TextColor(t.TextMuted)
+					ui.Spacer(c).PassThrough()
+					if s.Stage == "downloading" && s.BytesPerSecond > 0 {
+						ui.Text(c, formatBytes(int64(s.BytesPerSecond))+"/s").FontSize(fontSmall).TextColor(t.TextMuted)
+					}
+				})
+			})
+		})
+	})
+	*mounted = true
 }
 
 func (a *App) downloadButton(c *ui.Context) {
@@ -189,7 +213,7 @@ func (a *App) downloadButton(c *ui.Context) {
 		label, disabled = "游戏运行中", true
 	}
 	button := ui.ButtonBase(c.Key("download-action")).Height(40).Padding(0, 16).
-		Label(label).Disabled(disabled).OnClick(func() {
+		Label(label).Disabled(disabled).Transition(actionButtonReflowTransition(c)).OnClick(func() {
 		if a.downloadDirectory == "" {
 			a.navigate(settings)
 		} else if s.Stage == "completed" {
@@ -210,6 +234,7 @@ func (a *App) fullUpdateButton(c *ui.Context) {
 	}
 	button := ui.ButtonBase(c.Key("full-game-update")).Height(40).Padding(0, 12).
 		Label("改用完整更新").Disabled(a.onFullUpdate == nil || a.directoryBusy || a.GameBusy(game)).
+		Transition(actionButtonEnterExitTransition(c)).
 		OnClick(func() { a.onFullUpdate(game) })
 	a.buttonFeedback(button, c.Theme(), false, false)
 	button.Children(func() { ui.Text(c, "改用完整更新").FontSize(fontBody) })

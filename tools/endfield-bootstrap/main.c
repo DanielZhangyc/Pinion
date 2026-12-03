@@ -49,6 +49,52 @@ static int close_handle(HANDLE handle, const char *operation)
     return 0;
 }
 
+static int is_ascii_uint(const wchar_t *s)
+{
+    size_t n = 0;
+    if (!s || !*s) return 0;
+    for (; s[n]; ++n) {
+        if (s[n] < L'0' || s[n] > L'9' || n >= 5) return 0;
+    }
+    return 1;
+}
+
+static int append_screen_args(wchar_t *buf, size_t cap, int start, int argc, wchar_t **argv)
+{
+    size_t used = wcslen(buf);
+    for (int i = start; i < argc; ++i) {
+        const wchar_t *flag = argv[i];
+        int takes_value = !wcscmp(flag, L"-screen-fullscreen") ||
+                          !wcscmp(flag, L"-screen-width") ||
+                          !wcscmp(flag, L"-screen-height");
+        int is_standalone = !wcscmp(flag, L"-popupwindow");
+        if (!takes_value && !is_standalone) {
+            fputs("FAIL unsupported optional Endfield argument (only -screen-* flags allowed)\n", stderr);
+            return 1;
+        }
+        int n = swprintf(buf + used, cap - used, L" %ls", flag);
+        if (n < 0 || used + (size_t)n >= cap) {
+            fputs("FAIL game command line exceeds its buffer\n", stderr);
+            return 1;
+        }
+        used += (size_t)n;
+        if (takes_value) {
+            if (i + 1 >= argc || !is_ascii_uint(argv[i + 1])) {
+                fputs("FAIL -screen-* flag requires a non-negative integer value\n", stderr);
+                return 1;
+            }
+            ++i;
+            n = swprintf(buf + used, cap - used, L" %ls", argv[i]);
+            if (n < 0 || used + (size_t)n >= cap) {
+                fputs("FAIL game command line exceeds its buffer\n", stderr);
+                return 1;
+            }
+            used += (size_t)n;
+        }
+    }
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     STARTUPINFOEXW parent_start = {0};
@@ -59,7 +105,7 @@ int wmain(int argc, wchar_t **argv)
     LPPROC_THREAD_ATTRIBUTE_LIST parent_attributes = NULL;
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
     SIZE_T parent_attribute_bytes = 0, attribute_bytes = 0;
-    wchar_t parent_command[MAX_PATH + 3], game_command[MAX_PATH + 128];
+    wchar_t parent_command[MAX_PATH + 3], game_command[MAX_PATH + 256];
     DWORD error, wait_result, game_exit_code = 0;
     BOOL size_result;
     int length, parent_initialized = 0, initialized = 0, failed = 1, parent_assigned = 0;
@@ -67,8 +113,8 @@ int wmain(int argc, wchar_t **argv)
     int argument = job_test ? 2 : 1;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc != 4 && !job_test) {
-        fputs("Usage: gryph-endfield-bootstrap-r2.exe <absolute Games.exe> <absolute Endfield.exe> <absolute game cwd>\n"
+    if (!job_test && (argc < 4 || argc > 11)) {
+        fputs("Usage: gryph-endfield-bootstrap-r2.exe <absolute Games.exe> <absolute Endfield.exe> <absolute game cwd> [-screen-fullscreen 0 -screen-width W -screen-height H]\n"
               "   or: gryph-endfield-bootstrap-r2.exe --job-test <absolute Games.exe> <absolute system cmd.exe> <absolute cwd>\n", stderr);
         return 2;
     }
@@ -88,6 +134,9 @@ int wmain(int argc, wchar_t **argv)
                       L"\"%ls\" -launcher_lang=zh-cn -force-vulkan -launcher_sub_channel=1", argv[argument + 1]);
     if (length < 0 || (size_t)length >= COUNT(game_command)) {
         fputs("FAIL game command line exceeds its buffer\n", stderr);
+        return 2;
+    }
+    if (!job_test && argc > 4 && append_screen_args(game_command, COUNT(game_command), 4, argc, argv)) {
         return 2;
     }
 

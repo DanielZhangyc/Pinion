@@ -64,10 +64,13 @@ func DefaultResourcesDir() (string, error) {
 	return filepath.Clean(filepath.Join(filepath.Dir(executable), "..", "Resources", "runtime")), nil
 }
 
-// Provision reuses a valid installed runtime or installs the pinned package.
-// It never runs Wine, prepares prefixes, upgrades an existing installation or
-// falls back from a broken bundled package to a network download. Callbacks run
-// synchronously on the caller's goroutine and must not block.
+// Provision reuses an up-to-date installed runtime, installs the pinned package,
+// or upgrades an older valid installation when the bundled package carries a
+// strictly newer runtime ID (keeping previous version directories intact).
+// It never runs Wine, prepares prefixes, downgrades a newer runtime, overwrites
+// a damaged installation, or falls back from a broken bundled package to a
+// network download. Callbacks run synchronously on the caller's goroutine and
+// must not block.
 func Provision(ctx context.Context, options ProvisionOptions, progress func(ProvisionProgress)) (result Runtime, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return Runtime{}, err
@@ -88,6 +91,28 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 			progress(ProvisionProgress{Stage: stage, Completed: done, Total: total})
 		}
 	}
+	resolveDescriptor := func() (string, PackageDescriptor, error) {
+		resources := options.ResourcesDir
+		if resources == "" {
+			var err error
+			resources, err = DefaultResourcesDir()
+			if err != nil {
+				return "", PackageDescriptor{}, err
+			}
+		}
+		if !filepath.IsAbs(resources) {
+			return "", PackageDescriptor{}, errors.New("FineWine 资源路径必须是绝对路径")
+		}
+		descriptor, err := readPackageDescriptor(filepath.Join(resources, PackageDescriptorName))
+		if err != nil {
+			return resources, PackageDescriptor{}, err
+		}
+		return resources, descriptor, nil
+	}
+	needsUpgrade := func(installed Runtime) bool {
+		_, descriptor, err := resolveDescriptor()
+		return err == nil && compareNatural(descriptor.ID, installed.ID()) > 0
+	}
 	report("checking", 0, 0)
 	current := filepath.Join(root, "current")
 	if _, err := os.Lstat(current); err == nil {
@@ -95,8 +120,10 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if err != nil {
 			return Runtime{}, fmt.Errorf("现有 FineWine 损坏，保留原文件以便检查：%w", err)
 		}
-		report("ready", 1, 1)
-		return runtime, nil
+		if !needsUpgrade(runtime) {
+			report("ready", 1, 1)
+			return runtime, nil
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Runtime{}, err
 	}
@@ -119,29 +146,22 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		}
 		return Runtime{}, err
 	}
+	resources, descriptor, descErr := resolveDescriptor()
 	// Another process can finish between the initial read and acquiring the lock.
 	if _, err := os.Lstat(current); err == nil {
 		runtime, err := Open(ctx, current)
-		if err == nil {
-			report("ready", 1, 1)
+		if err != nil {
+			return Runtime{}, fmt.Errorf("现有 FineWine 损坏，保留原文件以便检查：%w", err)
 		}
-		return runtime, err
+		if descErr != nil || compareNatural(descriptor.ID, runtime.ID()) <= 0 {
+			report("ready", 1, 1)
+			return runtime, nil
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Runtime{}, err
 	}
-	resources := options.ResourcesDir
-	if resources == "" {
-		resources, err = DefaultResourcesDir()
-		if err != nil {
-			return Runtime{}, err
-		}
-	}
-	if !filepath.IsAbs(resources) {
-		return Runtime{}, errors.New("FineWine 资源路径必须是绝对路径")
-	}
-	descriptor, err := readPackageDescriptor(filepath.Join(resources, PackageDescriptorName))
-	if err != nil {
-		return Runtime{}, err
+	if descErr != nil {
+		return Runtime{}, descErr
 	}
 	version := filepath.Join(root, descriptor.ID)
 	if _, err := os.Lstat(version); err == nil {

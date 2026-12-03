@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	bootstrapVersion          = "1"
+	bootstrapVersion          = "2"
 	endfieldWindowsDirectory  = `C:\GryphEndfield`
 	endfieldWindowsExecutable = endfieldWindowsDirectory + `\Endfield.exe`
 )

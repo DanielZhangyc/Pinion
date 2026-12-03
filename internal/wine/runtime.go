@@ -156,7 +156,7 @@ func (r Runtime) environment(prefix string) []string {
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		polluted := false
-		for _, family := range []string{"CX_", "WINE", "DYLD_", "GST_", "DXVK_", "DXMT_", "VK_", "MVK_", "D3DMETAL_", "METAL_", "MTL_", "MESA_", "PROTON_", "ROSETTA_", "__GL_"} {
+		for _, family := range []string{"CX_", "WINE", "FINEWINE_AUTOMATION_", "DYLD_", "GST_", "DXVK_", "DXMT_", "VK_", "MVK_", "D3DMETAL_", "METAL_", "MTL_", "MESA_", "PROTON_", "ROSETTA_", "__GL_"} {
 			if strings.HasPrefix(key, family) {
 				polluted = true
 				break
@@ -433,10 +433,26 @@ func writeProfile(path string, profile prefixProfile) (resultErr error) {
 	return nil
 }
 
+// CheckPrefixIdle returns ErrPrefixBusy if a wineserver currently holds this
+// prefix's protocol lock, without starting Wine or altering process lifetime.
+func CheckPrefixIdle(prefix string) error {
+	return idlePrefix(prefix)
+}
+
 // Command deliberately leaves the game's lifetime independent of the launcher.
 func (r Runtime) Command(prefix, executable string, args []string, output io.Writer) *exec.Cmd {
+	return r.CommandWithEnv(prefix, executable, args, nil, output)
+}
+
+// CommandWithEnv builds a detached Wine command with scrubbed baseline
+// environment plus caller-supplied overrides (used by Scripting Mode for IPC).
+func (r Runtime) CommandWithEnv(prefix, executable string, args, extraEnv []string, output io.Writer) *exec.Cmd {
 	cmd := exec.Command(filepath.Join(r.Root, "bin", "wine"), append([]string{executable}, args...)...)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = filepath.Dir(executable), r.environment(prefix), output, output
+	env := r.environment(prefix)
+	if len(extraEnv) > 0 {
+		env = append(env, extraEnv...)
+	}
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = filepath.Dir(executable), env, output, output
 	return cmd
 }
 

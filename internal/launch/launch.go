@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -15,41 +16,124 @@ import (
 	"pinion/internal/download"
 	"pinion/internal/gamewatch"
 	"pinion/internal/paths"
+	"pinion/internal/settings"
 	"pinion/internal/wine"
 )
 
+// Options configures a single game launch as Normal Play or Automation/Scripting Mode.
+type Options struct {
+	Mode                settings.LaunchMode
+	ScriptingResolution string
+	AutomationDir       string
+}
+
 type Session struct {
-	LogPath   string
-	command   *exec.Cmd
-	log, lock *os.File
-	runtime   wine.Runtime
-	prefix    string
+	LogPath              string
+	command              *exec.Cmd
+	log, lock            *os.File
+	runtime              wine.Runtime
+	prefix               string
+	restoreScreenmanager bool
 }
 
 var ErrAlreadyRunning = errors.New("游戏正在启动或运行")
 
 type gameProfile struct {
-	id         download.GameID
-	title      string
-	executable string
-	prefix     string
-	backend    string
-	graphics   string
-	argument   string
+	id          download.GameID
+	title       string
+	executable  string
+	prefix      string
+	backend     string
+	graphics    string
+	argument    string
+	registryKey string
 }
 
 func profile(game download.GameID) (gameProfile, error) {
 	switch game {
 	case download.Arknights:
-		return gameProfile{game, "明日方舟", "Arknights.exe", "Arknights", "dxmt", "DXMT / D3D11", "-force-d3d11"}, nil
+		return gameProfile{game, "明日方舟", "Arknights.exe", "Arknights", "dxmt", "DXMT / D3D11", "-force-d3d11", ArknightsRegistryKey}, nil
 	case download.ArknightsBilibili:
 		// A separate prefix keeps Bilibili account data apart from the official client.
-		return gameProfile{game, "明日方舟（B 服）", "Arknights.exe", "ArknightsBilibili", "dxmt", "DXMT / D3D11", "-force-d3d11"}, nil
+		return gameProfile{game, "明日方舟（B 服）", "Arknights.exe", "ArknightsBilibili", "dxmt", "DXMT / D3D11", "-force-d3d11", ArknightsRegistryKey}, nil
 	case download.Endfield:
-		return gameProfile{game, "明日方舟：终末地", "Endfield.exe", "Endfield", "vulkan", "Vulkan", "-force-vulkan"}, nil
+		return gameProfile{game, "明日方舟：终末地", "Endfield.exe", "Endfield", "vulkan", "Vulkan", "-force-vulkan", EndfieldRegistryKey}, nil
 	default:
 		return gameProfile{}, fmt.Errorf("不支持启动的游戏：%q", game)
 	}
+}
+
+// OptionsFromSettings resolves per-game launch options from persisted settings.
+func OptionsFromSettings(prefs settings.Settings, game download.GameID) (Options, error) {
+	mode, err := prefs.EffectiveLaunchMode(string(game))
+	if err != nil {
+		return Options{}, err
+	}
+	res, err := prefs.EffectiveScriptingResolution(string(game))
+	if err != nil {
+		return Options{}, err
+	}
+	return Options{
+		Mode:                mode,
+		ScriptingResolution: res,
+		AutomationDir:       prefs.EffectiveAutomationDir(),
+	}, nil
+}
+
+// ResolveUnityCLIArgs returns Unity screen CLI flags for Automation/Scripting
+// Mode, or nil for Normal Play so native fullscreen/resolution is untouched.
+func ResolveUnityCLIArgs(opts Options) ([]string, error) {
+	mode := opts.Mode
+	if mode == "" {
+		mode = settings.LaunchModeNormal
+	}
+	if err := settings.ValidateLaunchMode(mode); err != nil {
+		return nil, err
+	}
+	if mode == settings.LaunchModeNormal {
+		return nil, nil
+	}
+	res := strings.TrimSpace(opts.ScriptingResolution)
+	if res == "" {
+		res = settings.DefaultScriptingResolution
+	}
+	w, h, err := settings.ParseScriptingResolution(res)
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"-screen-fullscreen", "0",
+		"-screen-width", strconv.Itoa(w),
+		"-screen-height", strconv.Itoa(h),
+	}, nil
+}
+
+// ResolveAutomationEnv validates/prepares FINEWINE_AUTOMATION_DIR (0700, owned,
+// non-symlink, sun_path < 104) and returns per-game IPC environment overrides.
+// In Normal Play it returns nil so winemac.drv remains completely dormant.
+func ResolveAutomationEnv(opts Options, game download.GameID) ([]string, error) {
+	p, err := profile(game)
+	if err != nil {
+		return nil, err
+	}
+	mode := opts.Mode
+	if mode == "" {
+		mode = settings.LaunchModeNormal
+	}
+	if err := settings.ValidateLaunchMode(mode); err != nil {
+		return nil, err
+	}
+	if mode == settings.LaunchModeNormal {
+		return nil, nil
+	}
+	autoDir, err := settings.EnsureAutomationDir(opts.AutomationDir)
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"FINEWINE_AUTOMATION_DIR=" + autoDir,
+		"FINEWINE_AUTOMATION_EXES=" + p.executable,
+	}, nil
 }
 
 // StartArknights uses the completed installation record, not a guessed version
@@ -151,12 +235,34 @@ func lockIdleGame(p gameProfile, downloadRoot string) (*os.File, error) {
 	return lock, nil
 }
 
-// Start uses each game's completed installation record and private prefix.
-// Existing CrossOver bottles and game payloads are never copied or changed.
-func Start(ctx context.Context, game download.GameID, downloadRoot string, logReady func(string)) (_ *Session, resultErr error) {
+// Start uses each game's completed installation record and private prefix in
+// Normal Play mode. Existing CrossOver bottles and game payloads are never copied or changed.
+func Start(ctx context.Context, game download.GameID, downloadRoot string, logReady func(string)) (*Session, error) {
+	return StartWithOptions(ctx, game, downloadRoot, Options{Mode: settings.LaunchModeNormal}, logReady)
+}
+
+// StartWithOptions launches a game in either Normal Play or Automation/Scripting Mode.
+// Closing the launcher never terminates the started Wine process.
+func StartWithOptions(ctx context.Context, game download.GameID, downloadRoot string, opts Options, logReady func(string)) (_ *Session, resultErr error) {
 	p, err := profile(game)
 	if err != nil {
 		return nil, err
+	}
+	mode := opts.Mode
+	if mode == "" {
+		mode = settings.LaunchModeNormal
+	}
+	opts.Mode = mode
+	if err := settings.ValidateLaunchMode(mode); err != nil {
+		return nil, err
+	}
+	screenArgs, err := ResolveUnityCLIArgs(opts)
+	if err != nil {
+		return nil, err
+	}
+	scriptingRes := strings.TrimSpace(opts.ScriptingResolution)
+	if mode == settings.LaunchModeAutomation && scriptingRes == "" {
+		scriptingRes = settings.DefaultScriptingResolution
 	}
 	layout, err := paths.Resolve()
 	if err != nil {
@@ -208,20 +314,62 @@ func Start(ctx context.Context, game download.GameID, downloadRoot string, logRe
 	if logReady != nil {
 		logReady(logPath)
 	}
-	runtime, err := wine.Discover(ctx)
-	if err != nil {
-		return nil, err
+	var rt wine.Runtime
+	var autoEnv []string
+	if mode == settings.LaunchModeAutomation {
+		autoEnv, err = ResolveAutomationEnv(opts, game)
+		if err != nil {
+			return nil, err
+		}
+		rt, err = wine.DiscoverAutomation(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		rt, err = wine.Discover(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	prefix := filepath.Join(root, "Prefixes", p.prefix)
-	if _, err := fmt.Fprintf(logFile, "Started: %s\nRuntime: %s\nPrefix: %s\nGame: %s\nVersion: %s\nGraphics: %s\n", time.Now().Format(time.RFC3339), runtime.Root, prefix, executable, record.Version, p.graphics); err != nil {
+	if _, err := fmt.Fprintf(logFile, "Started: %s\nMode: %s\nRuntime: %s (%s)\nPrefix: %s\nGame: %s\nVersion: %s\nGraphics: %s\n", time.Now().Format(time.RFC3339), mode, rt.Root, rt.ID(), prefix, executable, record.Version, p.graphics); err != nil {
 		return nil, err
 	}
-	if err := runtime.Prepare(ctx, prefix, p.backend, logFile); err != nil {
+	if mode == settings.LaunchModeAutomation {
+		if _, err := fmt.Fprintf(logFile, "Automation: resolution=%s %s\n", scriptingRes, strings.Join(autoEnv, " ")); err != nil {
+			return nil, err
+		}
+	}
+	if err := rt.Prepare(ctx, prefix, p.backend, logFile); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	var restoreScreenmanager bool
+	if mode == settings.LaunchModeAutomation {
+		if _, err := PrepareScriptingScreenmanager(prefix, p.registryKey, scriptingRes); err != nil {
+			return nil, fmt.Errorf("准备 MAA 窗口分辨率失败：%w", err)
+		}
+		restoreScreenmanager = true
+		defer func() {
+			if resultErr != nil && restoreScreenmanager {
+				if _, restoreErr := RestorePendingScreenmanager(prefix); restoreErr != nil {
+					resultErr = errors.Join(resultErr, fmt.Errorf("恢复原分辨率配置失败：%w", restoreErr))
+				}
+			}
+		}()
+	} else {
+		restored, err := RestorePendingScreenmanager(prefix)
+		if err != nil {
+			return nil, fmt.Errorf("恢复正常游玩分辨率配置失败：%w", err)
+		}
+		if restored {
+			_, _ = fmt.Fprintln(logFile, "Screenmanager: restored pending Normal Play snapshot before launch")
+		}
+	}
+
 	entry := executable
 	args := []string{p.argument}
 	if game == download.Endfield {
@@ -233,7 +381,7 @@ func Start(ctx context.Context, game download.GameID, downloadRoot string, logRe
 		if err != nil {
 			return nil, fmt.Errorf("准备终末地启动组件：%w", err)
 		}
-		args = []string{parent, endfieldWindowsExecutable, endfieldWindowsDirectory}
+		args = append([]string{parent, endfieldWindowsExecutable, endfieldWindowsDirectory}, screenArgs...)
 		if _, err := fmt.Fprintf(logFile, "Bootstrap: version=%s sha256=%s\nBootstrap path: %s\nOfficial parent: %s\nMapped game: %s\n", bootstrapVersion, bootstrapIdentity(), entry, parent, endfieldWindowsExecutable); err != nil {
 			return nil, err
 		}
@@ -241,14 +389,20 @@ func Start(ctx context.Context, game download.GameID, downloadRoot string, logRe
 			return nil, err
 		}
 	} else {
+		args = append(args, screenArgs...)
 		unityLog := "Z:" + strings.ReplaceAll(filepath.Join(logPath, "unity.log"), "/", "\\")
 		args = append(args, "-logFile", unityLog)
 	}
-	cmd := runtime.Command(prefix, entry, args, logFile)
+	var cmd *exec.Cmd
+	if mode == settings.LaunchModeAutomation {
+		cmd = rt.CommandWithEnv(prefix, entry, args, autoEnv, logFile)
+	} else {
+		cmd = rt.Command(prefix, entry, args, logFile)
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动%s失败：%w", p.title, err)
 	}
-	return &Session{LogPath: logPath, command: cmd, log: logFile, lock: lock, runtime: runtime, prefix: prefix}, nil
+	return &Session{LogPath: logPath, command: cmd, log: logFile, lock: lock, runtime: rt, prefix: prefix, restoreScreenmanager: restoreScreenmanager}, nil
 }
 
 func acquireLock(path string) (*os.File, error) {
@@ -271,7 +425,15 @@ func (s *Session) Wait() error {
 	// SDK/browser children can outlive the main PE process. Hold their log and
 	// the game lock until Wine confirms the entire prefix has become idle.
 	waitErr := s.runtime.Wait(context.Background(), s.prefix, s.log)
-	result := errors.Join(err, waitErr)
+	var restoreErr error
+	if s.restoreScreenmanager {
+		var restored bool
+		restored, restoreErr = RestorePendingScreenmanager(s.prefix)
+		if restored && restoreErr == nil {
+			_, _ = fmt.Fprintln(s.log, "Screenmanager: restored Normal Play resolution snapshot after exit")
+		}
+	}
+	result := errors.Join(err, waitErr, restoreErr)
 	_, logErr := fmt.Fprintf(s.log, "\nExited: %s\nResult: %v\n", time.Now().Format(time.RFC3339), result)
 	return errors.Join(result, logErr, s.log.Close(), s.lock.Close())
 }

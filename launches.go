@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"pinion/internal/app"
@@ -12,16 +13,18 @@ import (
 	"pinion/internal/gamewatch"
 	"pinion/internal/launch"
 	"pinion/internal/settings"
+	"pinion/internal/wine"
 
 	"github.com/egoist/mygo"
 )
 
-// All fields except the immutable services/context belong to the UI thread.
+// All fields except the immutable services/context and storeMu belong to the UI thread.
 type launches struct {
 	window  *mygo.Window
 	screen  *app.App
 	ctx     context.Context
 	store   *settings.Store
+	storeMu sync.Mutex
 	games   map[string]*gameLaunch
 	onGames func(bool, error)
 }
@@ -42,10 +45,10 @@ var launchGames = []struct {
 	{download.Endfield, "明日方舟：终末地", "Endfield.exe"},
 }
 
-func startLaunches(window *mygo.Window, screen *app.App, onGames func(bool, error)) error {
+func startLaunches(window *mygo.Window, screen *app.App, onGames func(bool, error)) (*launches, error) {
 	path, err := settings.DefaultPath()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &launches{window: window, screen: screen, ctx: ctx, store: settings.New(path), games: make(map[string]*gameLaunch), onGames: onGames}
@@ -54,9 +57,93 @@ func startLaunches(window *mygo.Window, screen *app.App, onGames func(bool, erro
 	}
 	window.OnClosed(cancel)
 	screen.OnLaunch(l.start)
+	screen.OnLaunchModeChange(l.setMode)
 	screen.OnOpenLaunchLog(l.openLog)
+	window.OnFocus(func() { go l.probeAutomationRuntime() })
+	go l.loadInitialModes()
+	go l.probeAutomationRuntime()
 	go l.monitor()
-	return nil
+	return l, nil
+}
+
+func (l *launches) loadInitialModes() {
+	l.storeMu.Lock()
+	prefs, err := l.store.Load()
+	l.storeMu.Unlock()
+	if err != nil {
+		log.Printf("load launch mode settings: %v", err)
+		return
+	}
+	l.update(func() {
+		for _, game := range launchGames {
+			id := string(game.id)
+			mode, modeErr := prefs.EffectiveLaunchMode(id)
+			res, resErr := prefs.EffectiveScriptingResolution(id)
+			if modeErr != nil || resErr != nil {
+				continue
+			}
+			l.screen.SetLaunchMode(id, app.LaunchModeState{
+				Mode:       string(mode),
+				Resolution: res,
+			})
+		}
+	})
+}
+
+func (l *launches) probeAutomationRuntime() {
+	ctx, cancel := context.WithTimeout(l.ctx, 15*time.Second)
+	defer cancel()
+	l.storeMu.Lock()
+	prefs, _ := l.store.Load()
+	l.storeMu.Unlock()
+	dir := prefs.EffectiveAutomationDir()
+
+	rt, err := wine.DiscoverAutomation(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	state := app.AutomationRuntimeState{Dir: dir}
+	if err != nil {
+		state.Error = err.Error()
+	} else {
+		state.Available = true
+		state.ID = rt.ID()
+	}
+	l.update(func() {
+		l.screen.SetAutomationRuntime(state)
+	})
+}
+
+func (l *launches) setMode(game, mode, resolution string) {
+	if _, ok := l.games[game]; !ok {
+		return
+	}
+	go func() {
+		l.storeMu.Lock()
+		defer l.storeMu.Unlock()
+		prefs, err := l.store.Load()
+		if err == nil {
+			err = prefs.SetGame(game, settings.GameSettings{
+				LaunchMode:          settings.LaunchMode(mode),
+				ScriptingResolution: resolution,
+			})
+		}
+		if err == nil {
+			err = l.store.Save(prefs)
+		}
+		if err != nil {
+			log.Printf("save launch mode %s (%s %s): %v", game, mode, resolution, err)
+			l.update(func() {
+				cur := l.screen.LaunchMode(game)
+				cur.Error = err.Error()
+				l.screen.SetLaunchMode(game, cur)
+			})
+			return
+		}
+		if mode == string(settings.LaunchModeAutomation) {
+			go l.probeAutomationRuntime()
+		}
+	}()
 }
 
 func (l *launches) update(fn func()) {
@@ -93,19 +180,33 @@ func (l *launches) start(game string) {
 	if !ok || g.active || g.state.Stage == "running" || !l.screen.RuntimeReady() || !l.screen.GameLaunchable(game) {
 		return
 	}
+	modeState := l.screen.LaunchMode(game)
 	g.active = true
 	g.observed = false
 	g.state = app.LaunchState{Stage: "preparing"}
 	l.publish(game)
 	go func() {
+		l.storeMu.Lock()
 		prefs, err := l.store.Load()
+		l.storeMu.Unlock()
 		if err != nil {
 			l.finish(game, err)
 			return
 		}
+		opts, err := launch.OptionsFromSettings(prefs, download.GameID(game))
+		if err != nil {
+			l.finish(game, err)
+			return
+		}
+		if modeState.Mode != "" {
+			opts.Mode = settings.LaunchMode(modeState.Mode)
+		}
+		if modeState.Resolution != "" {
+			opts.ScriptingResolution = modeState.Resolution
+		}
 		ctx, cancel := context.WithTimeout(l.ctx, 15*time.Minute)
 		defer cancel()
-		session, err := launch.Start(ctx, download.GameID(game), prefs.DownloadDirectory, func(path string) {
+		session, err := launch.StartWithOptions(ctx, download.GameID(game), prefs.DownloadDirectory, opts, func(path string) {
 			l.update(func() { g.state.LogPath = path; l.publish(game) })
 		})
 		if err != nil {
