@@ -259,8 +259,11 @@ func lockCacheApp(path string) (*os.File, error) {
 	return file, nil
 }
 
-// A matching executable digest establishes provenance even when Info.plist is
-// absent. Refuse unexplained files and symlinks rather than moving arbitrary data.
+// Wine's bundle layout is strictly fixed inside its loader-keyed winetemp
+// directory. macOS temp cleanup can prune Info.plist and/or the copied loader
+// executable independently, leaving an incomplete bundle that causes Wine's
+// prepare_app_bundle to fail with EIO. Refuse unexplained files, symlinks, or
+// mismatched executables rather than moving arbitrary data.
 func inspectCacheApp(app string, loaderSize int64, digest [sha256.Size]byte) (bool, os.FileInfo, error) {
 	info, err := ownedCacheDirectory(app)
 	if err != nil {
@@ -290,36 +293,83 @@ func inspectCacheApp(app string, loaderSize int64, digest [sha256.Size]byte) (bo
 	}
 	executable := filepath.Join(app, "Contents", "MacOS", name)
 	exeInfo, err := os.Lstat(executable)
-	if err != nil || !exeInfo.Mode().IsRegular() || exeInfo.Size() != loaderSize {
-		return false, nil, fmt.Errorf("无法确认 Wine 缓存归属：%s", app)
-	}
-	data, err := os.ReadFile(executable)
-	if err != nil {
+	hasValidExe := false
+	exeComplete := false
+	switch {
+	case err == nil:
+		if !exeInfo.Mode().IsRegular() || exeInfo.Size() != loaderSize {
+			return false, nil, fmt.Errorf("无法确认 Wine 缓存归属：%s", app)
+		}
+		data, err := os.ReadFile(executable)
+		if err != nil {
+			return false, nil, err
+		}
+		if sha256.Sum256(data) != digest {
+			return false, nil, fmt.Errorf("Wine 缓存可执行文件与当前 loader 不符：%s", app)
+		}
+		hasValidExe = true
+		exeComplete = exeInfo.Mode()&0100 != 0
+	case !errors.Is(err, os.ErrNotExist):
 		return false, nil, err
 	}
-	if sha256.Sum256(data) != digest {
-		return false, nil, fmt.Errorf("Wine 缓存可执行文件与当前 loader 不符：%s", app)
-	}
-	complete := exeInfo.Mode()&0100 != 0
-	plist, err := os.Lstat(filepath.Join(app, "Contents", "Info.plist"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	plistPath := filepath.Join(app, "Contents", "Info.plist")
+	plist, err := os.Lstat(plistPath)
+	hasPlist := false
+	plistComplete := false
+	switch {
+	case err == nil:
+		if !plist.Mode().IsRegular() {
+			return false, nil, fmt.Errorf("拒绝处理含异常文件或链接的 Wine 缓存：%s", plistPath)
+		}
+		hasPlist = true
+		plistComplete = plist.Size() > 0
+	case !errors.Is(err, os.ErrNotExist):
 		return false, nil, err
 	}
-	complete = complete && err == nil && plist.Mode().IsRegular() && plist.Size() > 0
 	link := filepath.Join(app, "Contents", "MacOS", "ntdll.so")
 	target, err := os.Readlink(link)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, info, nil
-	}
-	if err != nil || target != "../../../ntdll.so" {
+	hasValidNTDLL := false
+	ntdllComplete := false
+	switch {
+	case err == nil:
+		if target != "../../../ntdll.so" {
+			return false, nil, fmt.Errorf("Wine 缓存 ntdll 链接异常：%s", link)
+		}
+		hasValidNTDLL = true
+		ntdll, statErr := os.Stat(link)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return false, nil, statErr
+		}
+		ntdllComplete = statErr == nil && ntdll.Mode().IsRegular()
+	case !errors.Is(err, os.ErrNotExist):
 		return false, nil, fmt.Errorf("Wine 缓存 ntdll 链接异常：%s", link)
 	}
-	ntdll, err := os.Stat(link)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, nil, err
+	if !hasValidExe && !hasValidNTDLL && hasPlist {
+		ok, err := isWineCachePlist(plistPath, plist.Size())
+		if err != nil {
+			return false, nil, err
+		}
+		if !ok {
+			return false, nil, fmt.Errorf("无法确认 Wine 缓存归属：%s", app)
+		}
 	}
-	complete = complete && err == nil && ntdll.Mode().IsRegular()
-	return complete, info, nil
+	return exeComplete && plistComplete && ntdllComplete, info, nil
+}
+
+func isWineCachePlist(path string, size int64) (bool, error) {
+	if size == 0 {
+		return true, nil
+	}
+	if size > 64*1024 {
+		return false, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Contains(data, []byte("<key>NSPrincipalClass</key>")) &&
+		bytes.Contains(data, []byte("<string>WineApplication</string>")) &&
+		bytes.Contains(data, []byte("<key>CFBundleExecutable</key>")), nil
 }
 
 func idleLaunchCache(ctx context.Context, cache string) error {
