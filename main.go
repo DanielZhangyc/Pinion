@@ -6,6 +6,7 @@ import (
 
 	"pinion/internal/app"
 	"pinion/internal/paths"
+	"pinion/internal/settings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -39,14 +40,29 @@ func main() {
 			Content:       ui.View(screen.View),
 		})
 		startUpdateChecks(window, screen)
-		if err := startDownloads(window, screen); err != nil {
+		settingsPath, err := settings.DefaultPath()
+		if err != nil {
+			log.Fatal(err)
+		}
+		store := settings.New(settingsPath)
+		if res, err := store.Migrate(); err != nil {
+			log.Printf("migrate settings: %v", err)
+		} else {
+			if res.Migrated {
+				log.Printf("migrated settings v%d -> v%d (backup: %s)", res.FromVersion, res.ToVersion, res.BackupPath)
+			}
+			if len(res.UnknownFields) > 0 {
+				log.Printf("settings unknown top-level fields: %v", res.UnknownFields)
+			}
+		}
+		if err := startDownloads(window, screen, store); err != nil {
 			log.Fatal(err)
 		}
 		backgrounds, err := startBackgrounds(window, screen)
 		if err != nil {
 			log.Fatal(err)
 		}
-		launchCtrl, err := startLaunches(window, screen, backgrounds.observeGames)
+		launchCtrl, err := startLaunches(window, screen, store, backgrounds.observeGames)
 		if err != nil {
 			log.Fatal(err)
 		}

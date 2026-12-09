@@ -1,19 +1,45 @@
 package settings
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
 func TestMissingSettingsDoesNotCreateFiles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config", "settings.json")
-	got, err := New(path).Load()
-	if err != nil || got != (Settings{}) {
-		t.Fatalf("Load() = %+v, %v", got, err)
+	store := New(path)
+
+	got, err := store.Load()
+	if err != nil || got != Default() {
+		t.Fatalf("Load() = %+v, %v; want %+v", got, err, Default())
 	}
+
+	res, err := store.LoadResult()
+	if err != nil {
+		t.Fatalf("LoadResult() error = %v", err)
+	}
+	if res.Exists || res.Migrated || res.FromVersion != 0 || res.ToVersion != CurrentSchemaVersion || res.Settings != Default() || res.BackupPath != "" || len(res.UnknownFields) != 0 {
+		t.Fatalf("LoadResult() = %+v; want missing default result", res)
+	}
+
 	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
-		t.Fatalf("Load created configuration directory: %v", err)
+		t.Fatalf("Load/LoadResult created configuration directory: %v", err)
+	}
+}
+
+func TestDefaultMarshalsMinimalV2(t *testing.T) {
+	data, err := json.MarshalIndent(Default(), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "{\n  \"schema_version\": 2\n}"
+	if string(data) != want {
+		t.Fatalf("Default() JSON =\n%s\nwant:\n%s", string(data), want)
 	}
 }
 
@@ -21,30 +47,40 @@ func TestSaveAndLoad(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(t.TempDir(), "config", "settings.json")
 	store := New(path)
-	if err := store.Save(Settings{DownloadDirectory: filepath.Join(root, ".")}); err != nil {
+
+	if store.Path() != path {
+		t.Fatalf("Path() = %q, want %q", store.Path(), path)
+	}
+
+	if err := store.Save(Settings{Downloads: DownloadsSettings{Directory: filepath.Join(root, ".")}}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.Load()
-	if err != nil || got.DownloadDirectory != root {
-		t.Fatalf("Load() = %+v, %v; want %q", got, err, root)
+	if err != nil || got.SchemaVersion != CurrentSchemaVersion || got.Downloads.Directory != root {
+		t.Fatalf("Load() = %+v, %v; want v%d dir %q", got, err, CurrentSchemaVersion, root)
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("directory validation left files: %v, %v", entries, err)
 	}
-	if err := store.Save(Settings{DownloadDirectory: root, ArknightsChannel: "arknights-bilibili"}); err != nil {
+
+	want := Default()
+	want.Downloads.Directory = root
+	want.Games.ArknightsChannel = ArknightsChannelBilibili
+	if err := store.Save(want); err != nil {
 		t.Fatal(err)
 	}
 	got, err = store.Load()
-	if err != nil || got != (Settings{DownloadDirectory: root, ArknightsChannel: "arknights-bilibili"}) {
-		t.Fatalf("channel Load() = %+v, %v", got, err)
+	if err != nil || got != want {
+		t.Fatalf("channel Load() = %+v, %v; want %+v", got, err, want)
 	}
+
 	if err := store.Save(Settings{}); err != nil {
 		t.Fatal(err)
 	}
 	got, err = store.Load()
-	if err != nil || got != (Settings{}) {
-		t.Fatalf("cleared Load() = %+v, %v", got, err)
+	if err != nil || got != Default() {
+		t.Fatalf("cleared Load() = %+v, %v; want %+v", got, err, Default())
 	}
 	entries, err = os.ReadDir(filepath.Dir(path))
 	if err != nil || len(entries) != 1 || entries[0].Name() != "settings.json" {
@@ -97,12 +133,28 @@ func TestUnwritableDirectory(t *testing.T) {
 
 func TestMalformedSettingsAreReported(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
-	for _, data := range []string{"{", "null", " null \n", "[]", `{"download_directory":12}`} {
+	cases := []string{
+		"",
+		"{",
+		"null",
+		" null \n",
+		"[]",
+		"[1, 2]",
+		"123",
+		`"hello"`,
+		"true",
+		"false",
+		`{"download_directory":12}`,
+		`{"schema_version":2,"downloads":{"directory":12}}`,
+	}
+	for _, data := range cases {
 		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := New(path).Load(); err == nil {
 			t.Errorf("Load accepted malformed settings %q", data)
+		} else if errors.Is(err, ErrUnsupportedVersion) {
+			t.Errorf("Load(%q) unexpectedly wrapped ErrUnsupportedVersion: %v", data, err)
 		}
 	}
 }
@@ -111,34 +163,88 @@ func TestInvalidSavePreservesSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	store := New(path)
 	root := t.TempDir()
-	if err := store.Save(Settings{DownloadDirectory: root}); err != nil {
+	if err := store.Save(Settings{Downloads: DownloadsSettings{Directory: root}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Save(Settings{DownloadDirectory: filepath.Join(root, "missing")}); err == nil {
+	if err := store.Save(Settings{Downloads: DownloadsSettings{Directory: filepath.Join(root, "missing")}}); err == nil {
 		t.Fatal("Save accepted missing directory")
 	}
 	got, err := store.Load()
-	if err != nil || got.DownloadDirectory != root {
+	if err != nil || got.Downloads.Directory != root {
 		t.Fatalf("failed Save changed settings: %+v, %v", got, err)
 	}
 }
 
-func TestUpdateChannelWithDisconnectedDirectory(t *testing.T) {
-	store := New(filepath.Join(t.TempDir(), "settings.json"))
-	root := filepath.Join(t.TempDir(), "downloads")
-	if err := os.Mkdir(root, 0700); err != nil {
+func TestSaveOverwritesMalformedJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"downloads":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Save(Settings{DownloadDirectory: root}); err != nil {
+	root := t.TempDir()
+	store := New(path)
+	want := Default()
+	want.Downloads.Directory = root
+	if err := store.Save(want); err != nil {
+		t.Fatalf("Save over malformed JSON failed: %v", err)
+	}
+	got, err := store.Load()
+	if err != nil || got != want {
+		t.Fatalf("Load() = %+v, %v; want %+v", got, err, want)
+	}
+}
+
+func TestOfflineDiskUpdates(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "settings.json"))
+	root := filepath.Join(t.TempDir(), "downloads")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initial := Default()
+	initial.Downloads.Directory = root
+	initial.Automation.Dir = "/tmp/fw-offline"
+	if err := store.Save(initial); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(root, root+"-offline"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateArknightsChannel("arknights-bilibili"); err != nil {
-		t.Fatal(err)
+
+	if err := store.UpdateArknightsChannel(ArknightsChannelBilibili); err != nil {
+		t.Fatalf("UpdateArknightsChannel offline failed: %v", err)
 	}
-	want := Settings{DownloadDirectory: root, ArknightsChannel: "arknights-bilibili"}
+	if err := store.UpdateAccentColor("#1F7A5A"); err != nil {
+		t.Fatalf("UpdateAccentColor offline failed: %v", err)
+	}
+	if err := store.UpdateGame("arknights", GameSettings{
+		LaunchMode:          LaunchModeAutomation,
+		ScriptingResolution: " 1920X1080 ",
+	}); err != nil {
+		t.Fatalf("UpdateGame offline failed: %v", err)
+	}
+	if err := store.UpdateGame("endfield", GameSettings{
+		LaunchMode:          LaunchModeNormal,
+		ScriptingResolution: "2560x1440",
+	}); err != nil {
+		t.Fatalf("UpdateGame(endfield) offline failed: %v", err)
+	}
+
+	want := Settings{
+		SchemaVersion: CurrentSchemaVersion,
+		Downloads:     DownloadsSettings{Directory: root},
+		Appearance:    AppearanceSettings{AccentColor: "#1f7a5a"},
+		Games: GamesSettings{
+			ArknightsChannel: ArknightsChannelBilibili,
+			Arknights: GameSettings{
+				LaunchMode:          LaunchModeAutomation,
+				ScriptingResolution: "1920x1080",
+			},
+			Endfield: GameSettings{
+				LaunchMode:          LaunchModeNormal,
+				ScriptingResolution: "2560x1440",
+			},
+		},
+		Automation: AutomationSettings{Dir: "/tmp/fw-offline"},
+	}
 	if got, err := store.Load(); err != nil || got != want {
 		t.Fatalf("Load() = %+v, %v; want %+v", got, err, want)
 	}
@@ -147,10 +253,10 @@ func TestUpdateChannelWithDisconnectedDirectory(t *testing.T) {
 func TestUpdateChannelPreservesCorruptSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	const malformed = `{"download_directory":`
-	if err := os.WriteFile(path, []byte(malformed), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(malformed), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := New(path).UpdateArknightsChannel("arknights-bilibili"); err == nil {
+	if err := New(path).UpdateArknightsChannel(ArknightsChannelBilibili); err == nil {
 		t.Fatal("channel write accepted corrupt settings")
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != malformed {
@@ -158,20 +264,49 @@ func TestUpdateChannelPreservesCorruptSettings(t *testing.T) {
 	}
 }
 
-func mustWorkingDirectory(t *testing.T) string {
-	t.Helper()
-	path, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
+func TestValidateArknightsChannel(t *testing.T) {
+	for _, ok := range []string{"", ArknightsChannelOfficial, ArknightsChannelBilibili} {
+		if err := ValidateArknightsChannel(ok); err != nil {
+			t.Errorf("ValidateArknightsChannel(%q) = %v; want nil", ok, err)
+		}
 	}
-	return path
+	for _, bad := range []string{" ", " arknights ", "official", "bilibili", "endfield", "ARKNIGHTS"} {
+		if err := ValidateArknightsChannel(bad); err == nil {
+			t.Errorf("ValidateArknightsChannel(%q) succeeded; want error", bad)
+		}
+	}
+	store := New(filepath.Join(t.TempDir(), "settings.json"))
+	if err := store.UpdateArknightsChannel("invalid"); err == nil {
+		t.Fatal("UpdateArknightsChannel accepted invalid channel")
+	}
+}
+
+func TestValidateSchemaVersionField(t *testing.T) {
+	for _, valid := range []int{0, CurrentSchemaVersion} {
+		s := Settings{SchemaVersion: valid}
+		if err := s.Validate(); err != nil {
+			t.Errorf("Validate(SchemaVersion=%d) = %v; want nil", valid, err)
+		}
+	}
+	for _, invalid := range []int{-1, 1} {
+		s := Settings{SchemaVersion: invalid}
+		if err := s.Validate(); !errors.Is(err, ErrInvalidSchemaVersion) {
+			t.Errorf("Validate(SchemaVersion=%d) = %v; want ErrInvalidSchemaVersion", invalid, err)
+		}
+	}
+	future := Settings{SchemaVersion: CurrentSchemaVersion + 1}
+	err := future.Validate()
+	var uv *UnsupportedVersionError
+	if !errors.As(err, &uv) || !errors.Is(err, ErrUnsupportedVersion) || uv.Found != CurrentSchemaVersion+1 || uv.Supported != CurrentSchemaVersion {
+		t.Fatalf("Validate(future) = %v; want UnsupportedVersionError(%d, %d)", err, CurrentSchemaVersion+1, CurrentSchemaVersion)
+	}
 }
 
 func TestPerGameLaunchModeRoundtripAndDefaults(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	store := New(path)
 
-	// Legacy settings.json with only download_directory defaults both games to normal play.
+	// Legacy v0 settings.json with only download_directory defaults all games to normal play.
 	legacy := []byte(`{"download_directory": "/tmp/games"}` + "\n")
 	if err := os.WriteFile(path, legacy, 0o600); err != nil {
 		t.Fatal(err)
@@ -180,7 +315,10 @@ func TestPerGameLaunchModeRoundtripAndDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load legacy settings: %v", err)
 	}
-	for _, id := range []string{"arknights", "endfield"} {
+	if loaded.Downloads.Directory != "/tmp/games" {
+		t.Fatalf("Downloads.Directory = %q, want /tmp/games", loaded.Downloads.Directory)
+	}
+	for _, id := range []string{"arknights", "arknights-bilibili", "endfield"} {
 		mode, err := loaded.EffectiveLaunchMode(id)
 		if err != nil || mode != LaunchModeNormal {
 			t.Fatalf("%s default launch mode = %q, %v; want %q", id, mode, err, LaunchModeNormal)
@@ -194,17 +332,17 @@ func TestPerGameLaunchModeRoundtripAndDefaults(t *testing.T) {
 	// Independent per-game settings: Arknights in automation, Endfield in normal play.
 	downloadDir := t.TempDir()
 	updated := Settings{
-		DownloadDirectory: downloadDir,
-		Automation: AutomationSettings{
-			Dir:         "/tmp/fw-test",
-			AllowedExes: DefaultAllowedExes,
-		},
+		Downloads:  DownloadsSettings{Directory: downloadDir},
+		Automation: AutomationSettings{Dir: "/tmp/fw-test"},
 	}
 	if err := updated.SetGame("arknights", GameSettings{LaunchMode: LaunchModeAutomation, ScriptingResolution: "1280x720"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := updated.SetGame("endfield", GameSettings{LaunchMode: LaunchModeNormal, ScriptingResolution: "1920x1080"}); err != nil {
 		t.Fatal(err)
+	}
+	if updated.SchemaVersion != CurrentSchemaVersion {
+		t.Fatalf("SetGame did not stamp SchemaVersion: got %d, want %d", updated.SchemaVersion, CurrentSchemaVersion)
 	}
 	if err := store.Save(updated); err != nil {
 		t.Fatal(err)
@@ -284,11 +422,17 @@ func TestInvalidLaunchModeRejectedOnSaveAndLoad(t *testing.T) {
 		t.Fatal("Save accepted non-16:9 scripting_resolution")
 	}
 
-	if err := os.WriteFile(path, []byte(`{"games":{"arknights":{"launch_mode":"turbo"}}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Load(); err == nil {
-		t.Fatal("Load accepted invalid launch_mode")
+	for _, payload := range []string{
+		`{"games":{"arknights":{"launch_mode":"turbo"}}}`,
+		`{"schema_version":1,"games":{"arknights":{"launch_mode":"turbo"}}}`,
+		`{"schema_version":2,"games":{"arknights":{"launch_mode":"turbo"}}}`,
+	} {
+		if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Load(); err == nil {
+			t.Fatalf("Load accepted invalid launch_mode in %s", payload)
+		}
 	}
 }
 
@@ -339,4 +483,193 @@ func TestEnsureAutomationDirEnforcesPermissionsSymlinksAndSunPathLimit(t *testin
 	if err := ValidateAutomationDirPath(DefaultAutomationDir()); err != nil {
 		t.Fatalf("DefaultAutomationDir() %q failed validation: %v", DefaultAutomationDir(), err)
 	}
+}
+
+func TestAccentColorValidationAndUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"auto", "auto"},
+		{" AUTO ", "auto"},
+		{"#0071E3", "#0071e3"},
+		{"#18D1FF", "#18d1ff"},
+		{"#FFFA00", "#fffa00"},
+		{" #1F7A5A ", "#1f7a5a"},
+		{"#2c2c2e", "#2c2c2e"},
+	} {
+		got, err := NormalizeAccentColor(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("NormalizeAccentColor(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"0071e3", "#fff", "#12345g", "#12345678", "blue"} {
+		if got, err := NormalizeAccentColor(bad); err == nil {
+			t.Errorf("NormalizeAccentColor(%q) unexpectedly succeeded (%q)", bad, got)
+		}
+	}
+
+	store := New(filepath.Join(t.TempDir(), "settings.json"))
+	root := filepath.Join(t.TempDir(), "downloads")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(Settings{
+		Downloads:  DownloadsSettings{Directory: root},
+		Appearance: AppearanceSettings{AccentColor: "#5856D6"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load()
+	if err != nil || got.Appearance.AccentColor != "#5856d6" {
+		t.Fatalf("Load() = %+v, %v; want accent_color=#5856d6", got, err)
+	}
+
+	// UpdateAccentColor works even when the saved download directory is offline.
+	if err := os.Rename(root, root+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAccentColor("#1F7A5A"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load()
+	if err != nil || got.Appearance.AccentColor != "#1f7a5a" || got.Downloads.Directory != root {
+		t.Fatalf("after UpdateAccentColor: %+v, %v", got, err)
+	}
+	if err := store.UpdateAccentColor("AUTO"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load()
+	if err != nil || got.Appearance.AccentColor != AccentColorAuto {
+		t.Fatalf("after UpdateAccentColor(AUTO): %+v, %v", got, err)
+	}
+	if err := store.UpdateAccentColor("not-a-color"); err == nil {
+		t.Fatal("UpdateAccentColor accepted invalid color")
+	}
+}
+
+func TestConcurrentStoreStress(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	// Start from a v0 file so even the initial backup + migration runs under concurrency.
+	initialV0 := `{"download_directory":"/Volumes/Offline/Games","automation":{"dir":"/tmp/fw-stress","allowed_exes":"Arknights.exe"}}` + "\n"
+	if err := os.WriteFile(path, []byte(initialV0), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := New(path)
+	const iterations = 25
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8*iterations)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			ch := ArknightsChannelOfficial
+			if i%2 == 1 {
+				ch = ArknightsChannelBilibili
+			}
+			if err := store.UpdateArknightsChannel(ch); err != nil {
+				errCh <- err
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			color := AccentColorAuto
+			if i%2 == 1 {
+				color = "#18d1ff"
+			}
+			if err := store.UpdateAccentColor(color); err != nil {
+				errCh <- err
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			mode := LaunchModeNormal
+			res := "1280x720"
+			if i%2 == 1 {
+				mode = LaunchModeAutomation
+				res = "1920x1080"
+			}
+			if err := store.UpdateGame("arknights", GameSettings{LaunchMode: mode, ScriptingResolution: res}); err != nil {
+				errCh <- err
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if err := store.UpdateGame("endfield", GameSettings{LaunchMode: LaunchModeAutomation, ScriptingResolution: "2560x1440"}); err != nil {
+				errCh <- err
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if _, err := store.Load(); err != nil {
+				errCh <- err
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent store error: %v", err)
+	}
+
+	final, err := store.LoadResult()
+	if err != nil {
+		t.Fatalf("final LoadResult error: %v", err)
+	}
+	if !final.Exists || final.FromVersion != CurrentSchemaVersion || final.Migrated {
+		t.Fatalf("unexpected final LoadResult: %+v", final)
+	}
+	if final.Settings.Downloads.Directory != "/Volumes/Offline/Games" {
+		t.Fatalf("Downloads.Directory lost: %q", final.Settings.Downloads.Directory)
+	}
+	if final.Settings.Automation.Dir != "/tmp/fw-stress" {
+		t.Fatalf("Automation.Dir lost: %q", final.Settings.Automation.Dir)
+	}
+	if final.Settings.Games.Endfield != (GameSettings{LaunchMode: LaunchModeAutomation, ScriptingResolution: "2560x1440"}) {
+		t.Fatalf("Endfield settings lost: %+v", final.Settings.Games.Endfield)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "allowed_exes") {
+		t.Fatalf("migrated file still contains allowed_exes:\n%s", raw)
+	}
+	bakData, err := os.ReadFile(path + ".v0.bak")
+	if err != nil || string(bakData) != initialV0 {
+		t.Fatalf("v0 backup mismatch: %q, %v", bakData, err)
+	}
+}
+
+func mustWorkingDirectory(t *testing.T) string {
+	t.Helper()
+	path, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

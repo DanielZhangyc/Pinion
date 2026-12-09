@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"pinion/internal/app"
@@ -25,7 +29,7 @@ func TestChannelSaveKeepsLatestSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if prefs, err := store.Load(); err != nil || prefs.ArknightsChannel != latest.game {
+	if prefs, err := store.Load(); err != nil || prefs.Games.ArknightsChannel != latest.game {
 		t.Fatalf("saved preferences = %+v, %v", prefs, err)
 	}
 }
@@ -81,14 +85,261 @@ func TestDirectoryRecoveryKeepsLatestChannel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := settings.Default()
+	want.Downloads.Directory = directory
+	want.Games.ArknightsChannel = request.game
 	prefs, err := store.Load()
-	if err != nil || prefs != (settings.Settings{DownloadDirectory: directory, ArknightsChannel: request.game}) {
-		t.Fatalf("recovered preferences = %+v, %v", prefs, err)
+	if err != nil || prefs != want {
+		t.Fatalf("recovered preferences = %+v, %v; want %+v", prefs, err, want)
 	}
 	d.channelSaved(saved, nil)
 	d.channelSaved(request, errors.New("late result from the earlier save"))
 	view.Frame()
 	if view.HasText(warning) {
 		t.Fatal("stale channel save failure appeared after successful recovery")
+	}
+}
+
+func TestAccentColorSaveKeepsLatestSelection(t *testing.T) {
+	store := settings.New(filepath.Join(t.TempDir(), "settings.json"))
+	d := &downloads{store: store}
+	old := &accentSave{hex: "#c46d1b"}
+	latest := &accentSave{hex: "#1f7a5a"}
+	d.accent.Store(old)
+	d.accent.Store(latest)
+	for _, request := range []*accentSave{latest, old} {
+		if err := d.saveAccentColor(request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if prefs, err := store.Load(); err != nil || prefs.Appearance.AccentColor != latest.hex {
+		t.Fatalf("saved preferences = %+v, %v", prefs, err)
+	}
+}
+
+func TestAccentColorLoadKeepsSelectionMadeWhileLoading(t *testing.T) {
+	screen := app.New()
+	d := &downloads{screen: screen}
+	view := ui.NewTester(screen.View, 1080, 700)
+	if err := view.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	initial := d.accent.Load()
+	screen.OnAccentColorChange(func(hex string) { d.accent.Store(&accentSave{hex: hex}) })
+	if err := view.Click("主题色：松青"); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if d.accent.Load() == initial {
+		t.Fatal("accent selection was not delivered")
+	}
+	d.restoreAccentColor(initial, "#5856d6")
+	if got := screen.AccentColor(); got != "#1f7a5a" {
+		t.Fatalf("stale settings restored %q over the user's selection", got)
+	}
+}
+
+func TestDirectoryRecoveryKeepsLatestAccentColor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	screen := app.New()
+	store := settings.New(path)
+	d := &downloads{screen: screen, store: store}
+	d.accent.Store(&accentSave{hex: "#c93b47"})
+	directory := t.TempDir()
+	if _, err := d.saveDirectory(directory); err != nil {
+		t.Fatal(err)
+	}
+	prefs, err := store.Load()
+	if err != nil || prefs.Downloads.Directory != directory || prefs.Appearance.AccentColor != "#c93b47" {
+		t.Fatalf("recovered preferences = %+v, %v", prefs, err)
+	}
+}
+
+func TestFutureVersionRefusedBySaveDirectoryAndStartupLoad(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	raw := []byte("{\n  \"schema_version\": 99,\n  \"downloads\": {\n    \"directory\": \"/tmp/future-games\"\n  },\n  \"future_flag\": true\n}\n")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	screen := app.New()
+	store := settings.New(path)
+	d := &downloads{screen: screen, store: store, choosing: true}
+
+	// Startup load surfaces a clear Chinese upgrade message.
+	prefs, loadErr := d.loadSettings()
+	if !errors.Is(loadErr, settings.ErrUnsupportedVersion) {
+		t.Fatalf("loadSettings() err = %v; want ErrUnsupportedVersion", loadErr)
+	}
+	var unsupported *settings.UnsupportedVersionError
+	if !errors.As(loadErr, &unsupported) || unsupported.Found != 99 || unsupported.Supported != settings.CurrentSchemaVersion {
+		t.Fatalf("UnsupportedVersionError = %+v; want Found=99 Supported=%d", unsupported, settings.CurrentSchemaVersion)
+	}
+	wantMsg := fmt.Sprintf("配置文件版本过新（v99，当前仅支持 v%d），请升级 Pinion 后再修改设置", settings.CurrentSchemaVersion)
+	if got := formatLoadSettingsError(loadErr).Error(); got != wantMsg {
+		t.Fatalf("formatLoadSettingsError() = %q; want %q", got, wantMsg)
+	}
+
+	d.applyLoadedSettings(nil, nil, prefs, loadErr)
+	if d.choosing || d.directory != "" {
+		t.Fatalf("applyLoadedSettings state = choosing:%v directory:%q; want false, empty", d.choosing, d.directory)
+	}
+	view := ui.NewTester(screen.View, 1080, 700)
+	if err := view.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if !view.HasText("无法使用此目录") {
+		t.Fatal("settings page did not render directory error state after future-version load failure")
+	}
+
+	// saveDirectory must refuse to overwrite future-version settings even when pending selections exist.
+	d.channel.Store(&channelSave{game: settings.ArknightsChannelBilibili})
+	d.accent.Store(&accentSave{hex: "#1f7a5a"})
+	saved, saveErr := d.saveDirectory(t.TempDir())
+	if saved != nil || !errors.Is(saveErr, settings.ErrUnsupportedVersion) {
+		t.Fatalf("saveDirectory() = %v, %v; want nil, ErrUnsupportedVersion", saved, saveErr)
+	}
+	if got := formatSaveDirectoryError(saveErr).Error(); got != wantMsg {
+		t.Fatalf("formatSaveDirectoryError() = %q; want %q", got, wantMsg)
+	}
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, raw) {
+		t.Fatalf("future-version settings.json was modified:\ngot:  %q\nwant: %q", after, raw)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".bak") {
+			t.Fatalf("unexpected backup file %q created for future-version config", entry.Name())
+		}
+	}
+}
+
+func TestSharedStoreConcurrentDownloadsAndLaunches(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	store := settings.New(path)
+	initial := settings.Default()
+	initial.Automation.Dir = "/tmp/fw-501"
+	if err := store.Save(initial); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &downloads{store: store}
+	l := &launches{
+		store: store,
+		games: map[string]*gameLaunch{
+			"arknights":          {},
+			"arknights-bilibili": {},
+			"endfield":           {},
+		},
+	}
+
+	targetDir := t.TempDir()
+	const iterations = 20
+	errCh := make(chan error, 5*iterations)
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			if _, err := d.saveDirectory(targetDir); err != nil {
+				errCh <- fmt.Errorf("saveDirectory: %w", err)
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		channels := []string{settings.ArknightsChannelOfficial, settings.ArknightsChannelBilibili}
+		for i := range iterations {
+			req := &channelSave{game: channels[i%len(channels)]}
+			if i == iterations-1 {
+				req = &channelSave{game: settings.ArknightsChannelBilibili}
+			}
+			d.channel.Store(req)
+			if err := d.saveChannel(req); err != nil {
+				errCh <- fmt.Errorf("saveChannel: %w", err)
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		accents := []string{"#c46d1b", "#1f7a5a"}
+		for i := range iterations {
+			req := &accentSave{hex: accents[i%len(accents)]}
+			if i == iterations-1 {
+				req = &accentSave{hex: "#1f7a5a"}
+			}
+			d.accent.Store(req)
+			if err := d.saveAccentColor(req); err != nil {
+				errCh <- fmt.Errorf("saveAccentColor: %w", err)
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			if err := l.saveMode("arknights", string(settings.LaunchModeAutomation), "1920x1080"); err != nil {
+				errCh <- fmt.Errorf("saveMode arknights: %w", err)
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			if err := l.saveMode("endfield", string(settings.LaunchModeAutomation), "2560x1440"); err != nil {
+				errCh <- fmt.Errorf("saveMode endfield: %w", err)
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+
+	got, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := settings.Settings{
+		SchemaVersion: settings.CurrentSchemaVersion,
+		Downloads:     settings.DownloadsSettings{Directory: targetDir},
+		Appearance:    settings.AppearanceSettings{AccentColor: "#1f7a5a"},
+		Games: settings.GamesSettings{
+			ArknightsChannel: settings.ArknightsChannelBilibili,
+			Arknights: settings.GameSettings{
+				LaunchMode:          settings.LaunchModeAutomation,
+				ScriptingResolution: "1920x1080",
+			},
+			Endfield: settings.GameSettings{
+				LaunchMode:          settings.LaunchModeAutomation,
+				ScriptingResolution: "2560x1440",
+			},
+		},
+		Automation: settings.AutomationSettings{Dir: "/tmp/fw-501"},
+	}
+	if got != want {
+		t.Fatalf("concurrent shared-store settings =\n%+v\nwant:\n%+v", got, want)
 	}
 }

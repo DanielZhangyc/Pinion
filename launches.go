@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"sync"
 	"time"
 
 	"pinion/internal/app"
@@ -18,13 +17,13 @@ import (
 	"github.com/egoist/mygo"
 )
 
-// All fields except the immutable services/context and storeMu belong to the UI thread.
+// All fields except the immutable services/context belong to the UI thread.
+// store is goroutine-safe and shared across controllers.
 type launches struct {
 	window  *mygo.Window
 	screen  *app.App
 	ctx     context.Context
 	store   *settings.Store
-	storeMu sync.Mutex
 	games   map[string]*gameLaunch
 	onGames func(bool, error)
 }
@@ -45,13 +44,12 @@ var launchGames = []struct {
 	{download.Endfield, "明日方舟：终末地", "Endfield.exe"},
 }
 
-func startLaunches(window *mygo.Window, screen *app.App, onGames func(bool, error)) (*launches, error) {
-	path, err := settings.DefaultPath()
-	if err != nil {
-		return nil, err
+func startLaunches(window *mygo.Window, screen *app.App, store *settings.Store, onGames func(bool, error)) (*launches, error) {
+	if store == nil {
+		return nil, errors.New("settings store is nil")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	l := &launches{window: window, screen: screen, ctx: ctx, store: settings.New(path), games: make(map[string]*gameLaunch), onGames: onGames}
+	l := &launches{window: window, screen: screen, ctx: ctx, store: store, games: make(map[string]*gameLaunch), onGames: onGames}
 	for _, game := range launchGames {
 		l.games[string(game.id)] = &gameLaunch{}
 	}
@@ -67,9 +65,7 @@ func startLaunches(window *mygo.Window, screen *app.App, onGames func(bool, erro
 }
 
 func (l *launches) loadInitialModes() {
-	l.storeMu.Lock()
 	prefs, err := l.store.Load()
-	l.storeMu.Unlock()
 	if err != nil {
 		log.Printf("load launch mode settings: %v", err)
 		return
@@ -93,9 +89,10 @@ func (l *launches) loadInitialModes() {
 func (l *launches) probeAutomationRuntime() {
 	ctx, cancel := context.WithTimeout(l.ctx, 15*time.Second)
 	defer cancel()
-	l.storeMu.Lock()
-	prefs, _ := l.store.Load()
-	l.storeMu.Unlock()
+	prefs, err := l.store.Load()
+	if err != nil {
+		log.Printf("load automation settings: %v", err)
+	}
 	dir := prefs.EffectiveAutomationDir()
 
 	rt, err := wine.DiscoverAutomation(ctx)
@@ -114,28 +111,28 @@ func (l *launches) probeAutomationRuntime() {
 	})
 }
 
+func (l *launches) saveMode(game, mode, resolution string) error {
+	return l.store.UpdateGame(game, settings.GameSettings{
+		LaunchMode:          settings.LaunchMode(mode),
+		ScriptingResolution: resolution,
+	})
+}
+
 func (l *launches) setMode(game, mode, resolution string) {
 	if _, ok := l.games[game]; !ok {
 		return
 	}
 	go func() {
-		l.storeMu.Lock()
-		defer l.storeMu.Unlock()
-		prefs, err := l.store.Load()
-		if err == nil {
-			err = prefs.SetGame(game, settings.GameSettings{
-				LaunchMode:          settings.LaunchMode(mode),
-				ScriptingResolution: resolution,
-			})
-		}
-		if err == nil {
-			err = l.store.Save(prefs)
-		}
+		err := l.saveMode(game, mode, resolution)
 		if err != nil {
 			log.Printf("save launch mode %s (%s %s): %v", game, mode, resolution, err)
+			msg := err.Error()
+			if formatted, ok := formatUnsupportedVersionError(err); ok {
+				msg = formatted.Error()
+			}
 			l.update(func() {
 				cur := l.screen.LaunchMode(game)
-				cur.Error = err.Error()
+				cur.Error = msg
 				l.screen.SetLaunchMode(game, cur)
 			})
 			return
@@ -163,7 +160,7 @@ func (l *launches) downloadRoot() string {
 	if err != nil {
 		return ""
 	}
-	return prefs.DownloadDirectory
+	return prefs.Downloads.Directory
 }
 
 func launchTitle(game string) string {
@@ -186,9 +183,7 @@ func (l *launches) start(game string) {
 	g.state = app.LaunchState{Stage: "preparing"}
 	l.publish(game)
 	go func() {
-		l.storeMu.Lock()
 		prefs, err := l.store.Load()
-		l.storeMu.Unlock()
 		if err != nil {
 			l.finish(game, err)
 			return
@@ -206,7 +201,7 @@ func (l *launches) start(game string) {
 		}
 		ctx, cancel := context.WithTimeout(l.ctx, 15*time.Minute)
 		defer cancel()
-		session, err := launch.StartWithOptions(ctx, download.GameID(game), prefs.DownloadDirectory, opts, func(path string) {
+		session, err := launch.StartWithOptions(ctx, download.GameID(game), prefs.Downloads.Directory, opts, func(path string) {
 			l.update(func() { g.state.LogPath = path; l.publish(game) })
 		})
 		if err != nil {

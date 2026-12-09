@@ -47,6 +47,10 @@ type channelSave struct {
 	game string
 }
 
+type accentSave struct {
+	hex string
+}
+
 type downloads struct {
 	window     *mygo.Window
 	screen     *app.App
@@ -57,38 +61,33 @@ type downloads struct {
 	generation uint64
 	nextToken  uint64
 	jobs       map[string]*downloadJob
-	// saving serializes settings writers, each of which loads and replaces the file.
+	// saving serializes downloads-side preference writes so latest-selection guards stay ordered.
 	saving  sync.Mutex
 	channel atomic.Pointer[channelSave]
+	accent  atomic.Pointer[accentSave]
 }
 
-func startDownloads(window *mygo.Window, screen *app.App) error {
-	path, err := settings.DefaultPath()
-	if err != nil {
-		return err
+func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store) error {
+	if store == nil {
+		return errors.New("settings store is nil")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	d := &downloads{window: window, screen: screen, store: settings.New(path), ctx: ctx, jobs: make(map[string]*downloadJob), choosing: true}
+	d := &downloads{window: window, screen: screen, store: store, ctx: ctx, jobs: make(map[string]*downloadJob), choosing: true}
 	window.OnClosed(cancel)
 	screen.OnChooseDirectory(d.chooseDirectory)
 	screen.OnDownload(d.act)
 	screen.OnFullUpdate(d.fullUpdate)
 	screen.OnOpenDownload(d.openDirectory)
 	screen.OnSelectChannel(d.selectChannel)
+	screen.OnAccentColorChange(d.selectAccentColor)
 	window.OnFocus(func() { d.update(d.checkGameUpdates) })
 	screen.SetDownloadDirectory("", true, nil)
 	initialChannel := d.channel.Load()
+	initialAccent := d.accent.Load()
 	go func() {
 		prefs, err := d.loadSettings()
 		d.update(func() {
-			d.choosing = false
-			if err != nil {
-				log.Printf("load download settings: %v", err)
-				screen.SetDownloadDirectory("", false, fmt.Errorf("无法读取下载目录设置，请重新选择目录：%w", err))
-				return
-			}
-			d.restoreChannel(initialChannel, prefs.ArknightsChannel)
-			d.setDirectory(prefs.DownloadDirectory)
+			d.applyLoadedSettings(initialChannel, initialAccent, prefs, err)
 		})
 	}()
 	go func() {
@@ -192,7 +191,7 @@ func (d *downloads) chooseDirectory() {
 			d.choosing = false
 			if err != nil {
 				log.Printf("choose download directory: %v", err)
-				d.screen.SetDownloadDirectory(previous, false, fmt.Errorf("目录未保存，请选择可写入的文件夹：%w", err))
+				d.screen.SetDownloadDirectory(previous, false, formatSaveDirectoryError(err))
 				return
 			}
 			if len(paths) == 0 {
@@ -207,6 +206,40 @@ func (d *downloads) chooseDirectory() {
 	}()
 }
 
+func formatUnsupportedVersionError(err error) (error, bool) {
+	var unsupported *settings.UnsupportedVersionError
+	if errors.As(err, &unsupported) {
+		return fmt.Errorf("配置文件版本过新（v%d，当前仅支持 v%d），请升级 Pinion 后再修改设置", unsupported.Found, unsupported.Supported), true
+	}
+	return nil, false
+}
+
+func formatLoadSettingsError(err error) error {
+	if msg, ok := formatUnsupportedVersionError(err); ok {
+		return msg
+	}
+	return fmt.Errorf("无法读取下载目录设置，请重新选择目录：%w", err)
+}
+
+func formatSaveDirectoryError(err error) error {
+	if msg, ok := formatUnsupportedVersionError(err); ok {
+		return msg
+	}
+	return fmt.Errorf("目录未保存，请选择可写入的文件夹：%w", err)
+}
+
+func (d *downloads) applyLoadedSettings(initialChannel *channelSave, initialAccent *accentSave, prefs settings.Settings, err error) {
+	d.choosing = false
+	if err != nil {
+		log.Printf("load download settings: %v", err)
+		d.screen.SetDownloadDirectory("", false, formatLoadSettingsError(err))
+		return
+	}
+	d.restoreChannel(initialChannel, prefs.Games.ArknightsChannel)
+	d.restoreAccentColor(initialAccent, prefs.Appearance.AccentColor)
+	d.setDirectory(prefs.Downloads.Directory)
+}
+
 func (d *downloads) loadSettings() (settings.Settings, error) {
 	d.saving.Lock()
 	defer d.saving.Unlock()
@@ -219,21 +252,38 @@ func (d *downloads) restoreChannel(initial *channelSave, game string) {
 	}
 }
 
+func (d *downloads) restoreAccentColor(initial *accentSave, hex string) {
+	if d.accent.Load() == initial && hex != "" {
+		d.screen.SetAccentColor(hex)
+	}
+}
+
 // Only explicitly choosing a directory recovers unreadable settings. Preserve
 // the latest UI choice even if its earlier save failed on the damaged file.
+// Future-version configs are never overwritten.
 func (d *downloads) saveDirectory(directory string) (*channelSave, error) {
+	if directory != "" {
+		validated, err := settings.ValidateDirectory(directory)
+		if err != nil {
+			return nil, err
+		}
+		directory = validated
+	}
 	d.saving.Lock()
 	defer d.saving.Unlock()
-	prefs, err := d.store.Load()
+	var request *channelSave
+	err := d.store.UpdateOrRecover(func(prefs *settings.Settings, _ error) error {
+		prefs.Downloads.Directory = directory
+		request = d.channel.Load()
+		if request != nil {
+			prefs.Games.ArknightsChannel = request.game
+		}
+		if accentReq := d.accent.Load(); accentReq != nil {
+			prefs.Appearance.AccentColor = accentReq.hex
+		}
+		return nil
+	})
 	if err != nil {
-		prefs = settings.Settings{}
-	}
-	prefs.DownloadDirectory = directory
-	request := d.channel.Load()
-	if request != nil {
-		prefs.ArknightsChannel = request.game
-	}
-	if err := d.store.Save(prefs); err != nil {
 		return nil, err
 	}
 	if request != nil {
@@ -274,6 +324,25 @@ func (d *downloads) selectChannel(game string) {
 	go func() {
 		err := d.saveChannel(request)
 		d.update(func() { d.channelSaved(request, err) })
+	}()
+}
+
+func (d *downloads) saveAccentColor(request *accentSave) error {
+	d.saving.Lock()
+	defer d.saving.Unlock()
+	if d.accent.Load() != request {
+		return nil
+	}
+	return d.store.UpdateAccentColor(request.hex)
+}
+
+func (d *downloads) selectAccentColor(hex string) {
+	request := &accentSave{hex: hex}
+	d.accent.Store(request)
+	go func() {
+		if err := d.saveAccentColor(request); err != nil {
+			log.Printf("save accent color %s: %v", hex, err)
+		}
 	}()
 }
 

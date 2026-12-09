@@ -2,7 +2,6 @@
 package settings
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -11,8 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-
-	"pinion/internal/paths"
 )
 
 // LaunchMode controls whether a game starts for ordinary gameplay or with
@@ -23,18 +20,31 @@ const (
 	LaunchModeNormal     LaunchMode = "normal"
 	LaunchModeAutomation LaunchMode = "automation"
 
-	CurrentSchemaVersion       = 1
+	ArknightsChannelOfficial = "arknights"
+	ArknightsChannelBilibili = "arknights-bilibili"
+
 	DefaultScriptingResolution = "1280x720"
-	DefaultAllowedExes         = "Arknights.exe,Endfield.exe"
 
 	// macOS struct sockaddr_un.sun_path is 104 bytes including the trailing NUL.
 	// libfinewine_bridge enforces len(dir) + 25 < 104 for winemac-<pid>.sock.
 	MaxSunPathBytes       = 103
 	MaxAutomationDirBytes = 78
+
+	// AccentColorAuto instructs Pinion to automatically adapt its accent color to
+	// the active game (Arknights Cyan / Endfield Yellow).
+	AccentColorAuto = "auto"
 )
 
 // ScriptingResolutionPresets lists the UI's curated 16:9 windowed resolutions.
 var ScriptingResolutionPresets = []string{"1280x720", "1920x1080", "2560x1440"}
+
+type DownloadsSettings struct {
+	Directory string `json:"directory,omitempty"`
+}
+
+type AppearanceSettings struct {
+	AccentColor string `json:"accent_color,omitempty"`
+}
 
 type GameSettings struct {
 	LaunchMode          LaunchMode `json:"launch_mode,omitempty"`
@@ -42,22 +52,60 @@ type GameSettings struct {
 }
 
 type GamesSettings struct {
+	ArknightsChannel  string       `json:"arknights_channel,omitempty"`
 	Arknights         GameSettings `json:"arknights,omitzero"`
 	ArknightsBilibili GameSettings `json:"arknights-bilibili,omitzero"`
 	Endfield          GameSettings `json:"endfield,omitzero"`
 }
 
 type AutomationSettings struct {
-	Dir         string `json:"dir,omitempty"`
-	AllowedExes string `json:"allowed_exes,omitempty"`
+	Dir string `json:"dir,omitempty"`
 }
 
 type Settings struct {
-	SchemaVersion     int                `json:"schema_version,omitempty"`
-	DownloadDirectory string             `json:"download_directory"`
-	ArknightsChannel  string             `json:"arknights_channel,omitempty"`
-	Games             GamesSettings      `json:"games,omitzero"`
-	Automation        AutomationSettings `json:"automation,omitzero"`
+	SchemaVersion int                `json:"schema_version"`
+	Downloads     DownloadsSettings  `json:"downloads,omitzero"`
+	Appearance    AppearanceSettings `json:"appearance,omitzero"`
+	Games         GamesSettings      `json:"games,omitzero"`
+	Automation    AutomationSettings `json:"automation,omitzero"`
+}
+
+// Default returns a zero-preference Settings stamped with CurrentSchemaVersion.
+func Default() Settings {
+	return Settings{SchemaVersion: CurrentSchemaVersion}
+}
+
+// ValidateArknightsChannel checks that the persisted Arknights distribution
+// selection is empty (default) or a supported Arknights channel ID.
+func ValidateArknightsChannel(channel string) error {
+	switch channel {
+	case "", ArknightsChannelOfficial, ArknightsChannelBilibili:
+		return nil
+	default:
+		return fmt.Errorf("invalid arknights_channel %q: expected %q or %q", channel, ArknightsChannelOfficial, ArknightsChannelBilibili)
+	}
+}
+
+// NormalizeAccentColor validates an optional persisted accent setting:
+// empty (default), "auto" (per-game adaptive), or "#rrggbb" hex.
+func NormalizeAccentColor(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.EqualFold(trimmed, AccentColorAuto) {
+		return AccentColorAuto, nil
+	}
+	if len(trimmed) != 7 || trimmed[0] != '#' {
+		return "", fmt.Errorf("invalid accent_color %q: expected \"auto\" or #RRGGBB", raw)
+	}
+	for i := 1; i < 7; i++ {
+		c := trimmed[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return "", fmt.Errorf("invalid accent_color %q: expected \"auto\" or #RRGGBB", raw)
+		}
+	}
+	return strings.ToLower(trimmed), nil
 }
 
 func ValidateLaunchMode(mode LaunchMode) error {
@@ -100,6 +148,9 @@ func ParseScriptingResolution(raw string) (int, int, error) {
 }
 
 func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
 			return false
@@ -173,6 +224,35 @@ func EnsureAutomationDir(dir string) (string, error) {
 		return "", fmt.Errorf("automation directory %q must have mode 0700, got %04o", cleaned, perm)
 	}
 	return cleaned, nil
+}
+
+// ValidateDirectory returns a clean absolute path after verifying that the
+// existing directory accepts a temporary file. It does not create game folders.
+func ValidateDirectory(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("download directory is empty")
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve download directory: %w", err)
+	}
+	info, err := os.Stat(absolute)
+	if err != nil {
+		return "", fmt.Errorf("inspect download directory: %w", err)
+	}
+	if !info.IsDir() {
+		return "", errors.New("download path is not a directory")
+	}
+	probe, err := os.CreateTemp(absolute, ".gryph-write-check-*")
+	if err != nil {
+		return "", fmt.Errorf("download directory is not writable: %w", err)
+	}
+	closeErr := probe.Close()
+	removeErr := os.Remove(probe.Name())
+	if err := errors.Join(closeErr, removeErr); err != nil {
+		return "", fmt.Errorf("clean up download directory check: %w", err)
+	}
+	return absolute, nil
 }
 
 func (s Settings) Game(id string) (GameSettings, error) {
@@ -252,6 +332,17 @@ func (s Settings) EffectiveAutomationDir() string {
 }
 
 func (s Settings) Validate() error {
+	switch {
+	case s.SchemaVersion < 0:
+		return fmt.Errorf("%w: %d", ErrInvalidSchemaVersion, s.SchemaVersion)
+	case s.SchemaVersion > CurrentSchemaVersion:
+		return &UnsupportedVersionError{Found: s.SchemaVersion, Supported: CurrentSchemaVersion}
+	case s.SchemaVersion != 0 && s.SchemaVersion != CurrentSchemaVersion:
+		return fmt.Errorf("%w: expected %d, got %d", ErrInvalidSchemaVersion, CurrentSchemaVersion, s.SchemaVersion)
+	}
+	if err := ValidateArknightsChannel(s.Games.ArknightsChannel); err != nil {
+		return err
+	}
 	for _, entry := range []struct {
 		id  string
 		cfg GameSettings
@@ -274,137 +365,61 @@ func (s Settings) Validate() error {
 			return err
 		}
 	}
+	if _, err := NormalizeAccentColor(s.Appearance.AccentColor); err != nil {
+		return err
+	}
 	return nil
 }
 
-type Store struct {
-	path string
+func normalizeGameSettings(id string, cfg GameSettings) (GameSettings, error) {
+	if err := ValidateLaunchMode(cfg.LaunchMode); err != nil {
+		return GameSettings{}, fmt.Errorf("game %s: %w", id, err)
+	}
+	if cfg.ScriptingResolution != "" {
+		w, h, err := ParseScriptingResolution(cfg.ScriptingResolution)
+		if err != nil {
+			return GameSettings{}, fmt.Errorf("game %s: %w", id, err)
+		}
+		cfg.ScriptingResolution = fmt.Sprintf("%dx%d", w, h)
+	}
+	return cfg, nil
 }
 
-func New(path string) *Store {
-	return &Store{path: path}
-}
-
-func DefaultPath() (string, error) {
-	layout, err := paths.Resolve()
+func normalizeSettings(s *Settings) error {
+	n := *s
+	if n.SchemaVersion == 0 {
+		n.SchemaVersion = CurrentSchemaVersion
+	}
+	if err := n.Validate(); err != nil {
+		return err
+	}
+	accent, err := NormalizeAccentColor(n.Appearance.AccentColor)
 	if err != nil {
-		return "", fmt.Errorf("locate settings directory: %w", err)
+		return err
 	}
-	return filepath.Join(layout.Data, "settings.json"), nil
-}
-
-// ValidateDirectory returns a clean absolute path after verifying that the
-// existing directory accepts a temporary file. It does not create game folders.
-func ValidateDirectory(path string) (string, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", errors.New("download directory is empty")
+	n.Appearance.AccentColor = accent
+	if trimmed := strings.TrimSpace(n.Automation.Dir); trimmed != "" {
+		n.Automation.Dir = filepath.Clean(trimmed)
+	} else {
+		n.Automation.Dir = ""
 	}
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		return "", fmt.Errorf("resolve download directory: %w", err)
-	}
-	info, err := os.Stat(absolute)
-	if err != nil {
-		return "", fmt.Errorf("inspect download directory: %w", err)
-	}
-	if !info.IsDir() {
-		return "", errors.New("download path is not a directory")
-	}
-	probe, err := os.CreateTemp(absolute, ".gryph-write-check-*")
-	if err != nil {
-		return "", fmt.Errorf("download directory is not writable: %w", err)
-	}
-	closeErr := probe.Close()
-	removeErr := os.Remove(probe.Name())
-	if err := errors.Join(closeErr, removeErr); err != nil {
-		return "", fmt.Errorf("clean up download directory check: %w", err)
-	}
-	return absolute, nil
-}
-
-// Load does not create a configuration file or validate saved directories.
-// A previously selected disk may be disconnected when the launcher starts.
-func (s *Store) Load() (Settings, error) {
-	data, err := os.ReadFile(s.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return Settings{}, nil
-	}
-	if err != nil {
-		return Settings{}, fmt.Errorf("read settings: %w", err)
-	}
-	var settings *Settings
-	if err := json.Unmarshal(data, &settings); err != nil {
-		return Settings{}, fmt.Errorf("decode settings: %w", err)
-	}
-	if settings == nil {
-		return Settings{}, errors.New("decode settings: expected an object")
-	}
-	if err := settings.Validate(); err != nil {
-		return Settings{}, fmt.Errorf("validate settings: %w", err)
-	}
-	return *settings, nil
-}
-
-// Save atomically replaces the settings file after validating the selected
-// directory and launch mode configuration. An empty directory clears the user's selection.
-func (s *Store) Save(settings Settings) error {
-	if settings.DownloadDirectory != "" {
-		directory, err := ValidateDirectory(settings.DownloadDirectory)
+	for _, entry := range []struct {
+		id  string
+		dst *GameSettings
+	}{
+		{"arknights", &n.Games.Arknights},
+		{"arknights-bilibili", &n.Games.ArknightsBilibili},
+		{"endfield", &n.Games.Endfield},
+	} {
+		normalized, err := normalizeGameSettings(entry.id, *entry.dst)
 		if err != nil {
 			return err
 		}
-		settings.DownloadDirectory = directory
+		*entry.dst = normalized
 	}
-	return s.save(settings)
-}
-
-// UpdateArknightsChannel preserves the saved directory even if its disk is
-// disconnected. Callers serialize this read-modify-write with other writers.
-func (s *Store) UpdateArknightsChannel(game string) error {
-	prefs, err := s.Load()
-	if err != nil {
+	if err := n.Validate(); err != nil {
 		return err
 	}
-	prefs.ArknightsChannel = game
-	return s.save(prefs)
-}
-
-func (s *Store) save(settings Settings) error {
-	if err := settings.Validate(); err != nil {
-		return err
-	}
-	if strings.TrimSpace(settings.Automation.Dir) != "" {
-		settings.Automation.Dir = filepath.Clean(strings.TrimSpace(settings.Automation.Dir))
-	}
-	if settings.SchemaVersion == 0 && (settings.Games != (GamesSettings{}) || settings.Automation != (AutomationSettings{})) {
-		settings.SchemaVersion = CurrentSchemaVersion
-	}
-	data, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode settings: %w", err)
-	}
-	data = append(data, '\n')
-	directory := filepath.Dir(s.path)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("create settings directory: %w", err)
-	}
-	file, err := os.CreateTemp(directory, ".settings-*")
-	if err != nil {
-		return fmt.Errorf("create temporary settings: %w", err)
-	}
-	temporary := file.Name()
-	defer os.Remove(temporary)
-	if _, err := file.Write(data); err != nil {
-		return errors.Join(fmt.Errorf("write settings: %w", err), file.Close())
-	}
-	if err := file.Sync(); err != nil {
-		return errors.Join(fmt.Errorf("sync settings: %w", err), file.Close())
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close settings: %w", err)
-	}
-	if err := os.Rename(temporary, s.path); err != nil {
-		return fmt.Errorf("replace settings: %w", err)
-	}
+	*s = n
 	return nil
 }

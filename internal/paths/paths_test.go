@@ -65,7 +65,8 @@ func TestIsolatedLayoutAndFreshSettings(t *testing.T) {
 		t.Fatalf("DefaultPath() = %q, %v", path, err)
 	}
 	store := settings.New(path)
-	saved := settings.Settings{DownloadDirectory: base}
+	saved := settings.Default()
+	saved.Downloads.Directory = base
 	if err := store.Save(saved); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +79,7 @@ func TestIsolatedLayoutAndFreshSettings(t *testing.T) {
 	if err != nil || path != filepath.Join(second, "settings.json") {
 		t.Fatalf("fresh DefaultPath() = %q, %v", path, err)
 	}
-	if got, err := settings.New(path).Load(); err != nil || got != (settings.Settings{}) {
+	if got, err := settings.New(path).Load(); err != nil || got != settings.Default() {
 		t.Fatalf("fresh settings = %+v, %v", got, err)
 	}
 	if _, err := os.Stat(second); !errors.Is(err, os.ErrNotExist) {
