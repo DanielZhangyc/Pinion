@@ -59,16 +59,25 @@ Three approaches were evaluated for Wine + Unity windowing:
 
 ## 4. Settings Schema & Validation (`settings.json`)
 
-`internal/settings` extends `settings.json` backward-compatibly (existing files containing only `{"download_directory": "..."}` load cleanly with every game defaulting to `"normal"`):
+`internal/settings` persists `settings.json` using versioned **`schema_version: 2`** grouped sections (`downloads`, `appearance`, `games`, `automation`). `schema_version` is always serialized, while empty sections are omitted (`omitzero`), so a fresh default configuration serializes as `{"schema_version": 2}` with every game defaulting to `"normal"`:
 
 ```json
 {
-  "schema_version": 1,
-  "download_directory": "/Users/example/Games",
+  "schema_version": 2,
+  "downloads": {
+    "directory": "/Users/example/Games"
+  },
+  "appearance": {
+    "accent_color": "auto"
+  },
   "games": {
+    "arknights_channel": "arknights-bilibili",
     "arknights": {
       "launch_mode": "automation",
       "scripting_resolution": "1280x720"
+    },
+    "arknights-bilibili": {
+      "launch_mode": "normal"
     },
     "endfield": {
       "launch_mode": "normal",
@@ -76,14 +85,29 @@ Three approaches were evaluated for Wine + Unity windowing:
     }
   },
   "automation": {
-    "dir": "/tmp/fw-501",
-    "allowed_exes": "Arknights.exe,Endfield.exe"
+    "dir": "/tmp/fw-501"
   }
 }
 ```
 
+### Schema Versioning, Stepwise Migration & Safety
+
+- **Stepwise `v0 -> v1 -> v2` Migration**:
+  - Historical flat configs (`schema_version` absent or `0`, as well as `schema_version: 1`) migrate stepwise in memory and on disk through frozen wire definitions:
+    - **`v0 -> v1`**: Stamps `schema_version: 1`, validates launch/automation/appearance fields, and coerces unrecognized legacy `arknights_channel` values to `""`.
+    - **`v1 -> v2`**: Strictly validates `arknights_channel` (`""`, `"arknights"`, `"arknights-bilibili"`), regroups `download_directory` → `downloads.directory`, `accent_color` → `appearance.accent_color`, and `arknights_channel` → `games.arknights_channel`, and drops the unused `automation.allowed_exes` field.
+  - Unknown top-level JSON keys on disk are tolerated on load and reported (sorted) in `LoadResult.UnknownFields`; unknown nested keys are tolerated silently. Canonical `Save` emits only current `v2` fields.
+- **Read-Only Load, Startup Migration & Pre-Migration Backups**:
+  - `Store.Load()` and `Store.LoadResult()` are strictly read-only and never create directories, files, or backups.
+  - At startup, Pinion shares a single mutex-protected `*settings.Store` across controllers and runs a non-fatal `Store.Migrate()`. If a write occurs before `Migrate()` has run on an older on-disk file, `Save` / `Update*` also writes the pre-migration backup first.
+  - Before replacing an older `settings.json`, Pinion writes the exact raw original bytes with mode `0600` using atomic no-clobber creation and `Sync()` to `<data-dir>/settings.json.v<old>.bak`. If a backup already exists with identical bytes, it is reused idempotently; if different, a timestamped `settings.json.v<old>.<YYYYMMDD-HHMMSS>.bak` (with `-1`, `-2`, … on same-second collisions) is created so earlier backups are never overwritten. Any backup failure aborts migration and leaves `settings.json` untouched.
+- **Future-Version Guard**:
+  - `schema_version` must be a non-negative base-10 JSON integer; malformed values return `ErrInvalidSchemaVersion`.
+  - Files with `schema_version > 2` return `*UnsupportedVersionError` (`errors.Is(..., ErrUnsupportedVersion)`) across `Load`, `LoadResult`, `Migrate`, `Save`, `Update`, and `UpdateOrRecover`. Pinion refuses to overwrite future-version configs or write backups for them, and surfaces an upgrade notice in the UI instead of resetting the file.
+
 ### Validation Rules (Fail-Fast Before Touching Runtime or Registry)
 
+- **`games.arknights_channel`**: Must be `""`, `"arknights"`, or `"arknights-bilibili"` (coerced to `""` only during `v0 -> v1` migration; strictly rejected in `v1` and `v2`).
 - **`launch_mode`**: Must be `""` (defaults to `"normal"`), `"normal"`, or `"automation"`. Invalid values return explicit validation errors rather than silently enabling automation.
 - **`scripting_resolution`**: Supported presets: `1280x720` (default), `1920x1080`, `2560x1440` (or any custom `<W>x<H>` satisfying `W >= 1280`, `H >= 720`, `W > H`, `|W/H - 16/9| / (16/9) <= 0.02`, AND exact scaled-width parity `round(720 * W / H) == 1280`). Non-16:9 (`1600x1000`, `800x600`), portrait (`720x1280`), sub-720p, and drift resolutions (`1360x768`, where `round(720*1360/768) == 1275 != 1280`) are rejected before modifying `user.reg` or generating CLI args.
 - **`automation.dir` (`FINEWINE_AUTOMATION_DIR`)**:
