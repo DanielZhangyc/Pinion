@@ -19,20 +19,39 @@ const (
 type gameContentKey page
 
 const (
-	sidebarWidth          = 232
-	collapsedSidebarWidth = 82
-	navButtonHeight       = 44
-	navButtonGap          = 6
-	sidebarBottomPadding  = 16
+	sidebarWidth          = 240 // 60 * 4px
+	collapsedSidebarWidth = 88  // 22 * 4px
+	headerHeight          = 56  // 14 * 4px
+	sidebarToggleSize     = 40  // 10 * 4px
+	sidebarPadX           = space4
+	navButtonHeight       = space12 // 48px
+	navButtonGap          = space2  // 8px
+	sidebarBottomPadding  = space6  // 24px
+	pagePadding           = space12 // 48px (1.5x generous margin)
+	launchCardMaxWidth    = 480     // 120 * 4px
+	actionButtonHeight    = 44      // 11 * 4px
+	iconButtonSize        = 36      // 9 * 4px
+	settingsButtonHeight  = 36      // 9 * 4px
+	settingsRowMinHeight  = 40      // 10 * 4px
+	swatchSize            = 28      // 7 * 4px
+	swatchWellWidth       = 44      // 11 * 4px
+	settingsMaxWidth      = 680     // 170 * 4px
+	settingsLabelWidth    = 148     // 37 * 4px
 
 	cardResizeDuration         = 240 * time.Millisecond
 	cardResizeKeyboardDuration = 160 * time.Millisecond
-	pageTransitionDuration     = 270 * time.Millisecond
-	pageKeyboardDuration       = 170 * time.Millisecond
+	pageTransitionDuration     = 260 * time.Millisecond
+	pageKeyboardDuration       = 160 * time.Millisecond
 	reduceMotionFadeDuration   = 150 * time.Millisecond
+	navSlideSpringDuration     = 220 * time.Millisecond
+	navSlideKeyboardDuration   = 140 * time.Millisecond
+	navCrossFadeDuration       = 150 * time.Millisecond
+	accentTransitionDuration   = 160 * time.Millisecond
 	buttonHoverDuration        = 130 * time.Millisecond
 	buttonPressDuration        = 120 * time.Millisecond
+	intentRevealDuration       = 160 * time.Millisecond
 	playbackIconDuration       = 170 * time.Millisecond
+	scrollIntentHold           = 2400 * time.Millisecond
 )
 
 // Presentation describes user choices, independently of native player objects.
@@ -58,56 +77,65 @@ var drawerEase = ui.CubicBezier(.32, .72, 0, 1)
 
 // App owns persistent state. UI elements belong only to their current build.
 type App struct {
-	page               page
-	arknightsChannel   int
-	channelSaveError   string
-	onSelectChannel    func(string)
-	artwork            *Artwork
-	collapsed          bool
-	compactWidth       float32
-	videoPaused        bool
-	videoReady         bool
-	videoAvailable     bool
-	videoStatus        string
-	mediaStatus        string
-	mediaError         string
-	playbackError      string
-	gameError          string
-	onPresentation     func(Presentation)
-	glassPainter       GlassPainter
-	nativeBackground   bool
-	reduceTransparency bool
-	downloadDirectory  string
-	directoryBusy      bool
-	directoryError     string
-	downloads          map[string]DownloadState
-	gameUpdates        map[string]GameUpdateState
-	launches           map[string]LaunchState
-	launchModes        map[string]LaunchModeState
-	automationRuntime  AutomationRuntimeState
-	onLaunch           func(string)
-	onLaunchModeChange func(string, string, string)
-	onOpenLaunchLog    func(string)
-	onChooseDirectory  func()
-	onDownload         func(string)
-	onFullUpdate       func(string)
-	onOpenDownload     func(string)
-	runtime            RuntimeState
-	onRuntimeAction    func()
-	runtimeRepair      RuntimeRepairState
-	onRuntimeRepair    func()
-	onInstallRosetta   func()
-	update             UpdateState
-	dismissedUpdate    string
-	onCheckUpdate      func()
-	onOpenUpdate       func()
+	page                page
+	arknightsChannel    int
+	channelSaveError    string
+	onSelectChannel     func(string)
+	artwork             *Artwork
+	collapsed           bool
+	compactWidth        float32
+	videoPaused         bool
+	videoReady          bool
+	videoAvailable      bool
+	videoStatus         string
+	mediaStatus         string
+	mediaError          string
+	playbackError       string
+	gameError           string
+	onPresentation      func(Presentation)
+	glassPainter        GlassPainter
+	nativeBackground    bool
+	reduceTransparency  bool
+	downloadDirectory   string
+	directoryBusy       bool
+	directoryError      string
+	downloads           map[string]DownloadState
+	gameUpdates         map[string]GameUpdateState
+	launches            map[string]LaunchState
+	launchModes         map[string]LaunchModeState
+	automationRuntime   AutomationRuntimeState
+	onLaunch            func(string)
+	onLaunchModeChange  func(string, string, string)
+	onOpenLaunchLog     func(string)
+	onChooseDirectory   func()
+	onDownload          func(string)
+	onFullUpdate        func(string)
+	onOpenDownload      func(string)
+	runtime             RuntimeState
+	onRuntimeAction     func()
+	runtimeRepair       RuntimeRepairState
+	onRuntimeRepair     func()
+	onInstallRosetta    func()
+	update              UpdateState
+	dismissedUpdate     string
+	onCheckUpdate       func()
+	onOpenUpdate        func()
+	accentColor         ui.Color
+	accentAuto          bool
+
+	// Desktop multi-level menu & intent-reveal interaction state.
+	launchMenu       desktopMenuState
+	launchCardHandle ui.Handle
+	cardScrollUntil  time.Time
+	settingsScroll   ui.ScrollState
 
 	// Navigation continuity animation metadata (never stores UI elements).
 	navInit        bool
 	navLastPage    page
+	navLastGame    page
+	navGameAlpha   float32
 	navLastSideH   float32
 	navLastTopPad  float32
-	navLeadIsBot   bool
 	navKeyboard    bool
 	prevPage       page
 	pageSeq        uint64
@@ -120,13 +148,16 @@ func New() *App {
 		page:         endfield,
 		prevPage:     endfield,
 		navLastPage:  endfield,
+		navLastGame:  endfield,
 		compactWidth: collapsedSidebarWidth,
 		mediaStatus:  "正在检查官方素材…",
+		accentColor:  ui.Hex(defaultAccentHex),
 		downloads:    make(map[string]DownloadState),
 		gameUpdates:  make(map[string]GameUpdateState),
 		launches:     make(map[string]LaunchState),
 		launchModes:  make(map[string]LaunchModeState),
 		runtime:      RuntimeState{Stage: "checking"},
+		launchMenu:   newDesktopMenuState(),
 	}
 }
 
@@ -167,6 +198,7 @@ func (a *App) navigate(destination page) {
 
 func (a *App) navigateInput(destination page, keyboard bool) {
 	if destination != a.page {
+		a.launchMenu.reset()
 		a.prevPage = a.page
 		a.page = destination
 		a.pageSeq++
@@ -204,18 +236,40 @@ func (a *App) SetArtwork(artwork *Artwork) {
 	a.artwork = artwork
 }
 
+func ceilTo4(v float32) float32 {
+	if v <= 0 {
+		return 0
+	}
+	return float32(((int(math.Ceil(float64(v))) + 3) / 4) * 4)
+}
+
+func ceilTo8(v float32) float32 {
+	if v <= 0 {
+		return 0
+	}
+	return float32(((int(math.Ceil(float64(v))) + 7) / 8) * 8)
+}
+
 func (a *App) View(c *ui.Context) {
-	// Copy the current system theme on each build so appearance changes keep
-	// propagating after the application opens.
 	colors := a.palette(*c.Theme())
-	accentAnim := a.accentAnimation(c)
-	colors.Accent = c.Root().AnimateColor("page-accent", colors.Accent, accentAnim)
-	colors.AccentHover = c.Root().AnimateColor("page-accent-hover", colors.AccentHover, accentAnim)
-	colors.AccentPressed = c.Root().AnimateColor("page-accent-pressed", colors.AccentPressed, accentAnim)
+	accentAnim := ui.Animation{Duration: accentTransitionDuration, Ease: ui.EaseOut}
+	if c.Preferences().ReduceMotion {
+		accentAnim = ui.Animation{Duration: reduceMotionFadeDuration, Ease: ui.EaseInOut}
+	}
+	colors.Accent = c.Root().AnimateColor("theme-accent", colors.Accent, accentAnim)
+	colors.AccentHover = c.Root().AnimateColor("theme-accent-hover", colors.AccentHover, accentAnim)
+	colors.AccentPressed = c.Root().AnimateColor("theme-accent-pressed", colors.AccentPressed, accentAnim)
+	colors.AccentText = c.Root().AnimateColor("theme-accent-text", colors.AccentText, accentAnim)
+	colors.Selection = colors.Accent.Alpha(.18)
+	colors.Focus = colors.Accent.Alpha(.55)
+	if colors.Dark {
+		colors.Selection = colors.Accent.Alpha(.28)
+		colors.Focus = colors.Accent.Alpha(.65)
+	}
 	theme := colors.Theme
 	c.SetTheme(&theme)
-	// Native imagery and blur sit below the UI's tinted palette surfaces.
 	c.Root().Background(ui.Transparent)
+
 	root := ui.Column(c.Key("window")).Fill().TextColor(theme.Text)
 	bar := c.TitleBar()
 	compactWidth := compactSidebarWidth(bar.Left)
@@ -233,32 +287,43 @@ func (a *App) View(c *ui.Context) {
 		}
 		sidebar := ui.Rect{X: r.X, Y: r.Y, W: width, H: r.H}
 		a.glass(GlassSidebar, sidebar, 0, theme.Dark)
-		p.Fill(sidebar, a.materialTint(colors.panel, .4), 0)
-		p.Fill(ui.Rect{X: r.X + width - hairline, Y: r.Y, W: hairline, H: r.H}, colors.divider, 0)
+		p.Fill(sidebar, a.materialTint(colors.sidebar, .82), 0)
 	})
+
 	pageJustChanged := a.pageEnteredSeq != a.pageSeq
 	a.pageEnteredSeq = a.pageSeq
-	reduceMotion := c.Preferences().ReduceMotion
-	sidebarTop := max(float32(16), max(bar.Height, 28)+40-52)
+	toggleTop := ceilTo4(max(bar.Height, 28))
+	sidebarTop := max(float32(space6), ceilTo4(toggleTop+sidebarToggleSize+space4-headerHeight))
+
 	root.Children(func() {
-		// The header remains draggable; the compact toggle sits below the lights.
-		ui.Row(c.Key("header")).FillWidth().Height(52).Gap(0).Children(func() {
+		ui.Row(c.Key("header")).FillWidth().Height(headerHeight).Gap(0).Children(func() {
 			ui.Box(c).Fill().DragWindow()
 		})
 		ui.Row(c.Key("body")).FillWidth().Grow(1).AlignItems(ui.Stretch).Children(func() {
 			sidebar := ui.Column(c.Key("sidebar")).Label("游戏导航").Width(width).Shrink(0).FillHeight().Clip().
-				Padding(sidebarTop, 12, sidebarBottomPadding).Gap(navButtonGap)
-			capTop, capBot, capsuleReady := a.sidebarCapsuleSpan(sidebar, sidebarTop)
+				Padding(sidebarTop, sidebarPadX, sidebarBottomPadding).Gap(navButtonGap)
+			ind := a.sidebarIndicatorState(c, sidebar, sidebarTop)
 			sidebar.Draw(func(p *ui.Painter, r ui.Rect) {
-				if reduceMotion {
+				if ind.reduceMotion {
+					for i, alpha := range ind.rmOpacity {
+						if alpha > 0.005 {
+							top, _ := navItemSpan(page(i), sidebarTop, r.H)
+							p.Fill(navCapsuleRect(r, top), colors.itemActive.Alpha(alpha), radiusMedium)
+						}
+					}
 					return
 				}
-				top, bot := capTop, capBot
-				if !capsuleReady {
-					top, bot = navItemSpan(a.page, sidebarTop, r.H)
+				if ind.gameOpacity > 0.005 {
+					top := ind.gameTop
+					if !ind.ready {
+						top, _ = navItemSpan(a.navLastGame, sidebarTop, r.H)
+					}
+					p.Fill(navCapsuleRect(r, top), colors.itemActive.Alpha(ind.gameOpacity), radiusMedium)
 				}
-				capRect := navCapsuleRect(r, top, bot)
-				p.Fill(capRect, theme.SurfacePressed, controlRadius)
+				if ind.settingsOpacity > 0.005 {
+					top, _ := navItemSpan(settings, sidebarTop, r.H)
+					p.Fill(navCapsuleRect(r, top), colors.itemActive.Alpha(ind.settingsOpacity), radiusMedium)
+				}
 			})
 			sidebar.Children(func() {
 				a.navigation(c, "arknights", "明日方舟", arknights, arknightsIcon, width)
@@ -266,6 +331,7 @@ func (a *App) View(c *ui.Context) {
 				ui.Spacer(c)
 				a.navigation(c, "settings", "设置", settings, settingsIcon, width)
 			})
+
 			content := ui.Column(c.Key("main")).Grow(1).FillHeight().Clip()
 			if a.page == settings {
 				content.Background(theme.Background)
@@ -273,23 +339,28 @@ func (a *App) View(c *ui.Context) {
 			content.Children(func() {
 				a.updateNotice(c)
 				if a.page == settings {
-					// Settings stays opaque so underlying game text never bleeds through,
-					// entering from the bottom (settings tab side) and reversing on exit.
 					body := ui.Scroll(c.Key("page-settings")).FillWidth().Grow(1).
+						TrackScroll(&a.settingsScroll).
 						Background(theme.Background).
-						Transition(a.pageTransition(c, 18, 14, pageJustChanged))
+						Transition(a.pageTransition(c, 16, 12, pageJustChanged))
 					body.Children(func() {
-						ui.Column(c).FillWidth().Padding(12, 36, 36).Gap(28).Children(func() {
+						ui.Column(c).FillWidth().AlignItems(ui.Center).
+							Padding(space8, pagePadding, pagePadding).Gap(0).Children(func() {
 							a.settings(c)
 						})
 					})
 				} else {
-					// Game container is shared between arknights and endfield; it enters from
-					// the top when returning from settings and exits upward when opening settings.
 					body := ui.Column(c.Key("page-game")).FillWidth().Grow(1).
-						Transition(a.pageTransition(c, -18, -14, pageJustChanged && a.prevPage == settings))
+						HandleInput(func(ev ui.InputEvent) bool {
+							if ev.Kind == ui.InputScroll {
+								a.cardScrollUntil = ev.Time.Add(scrollIntentHold)
+								return false
+							}
+							return false
+						}).
+						Transition(a.pageTransition(c, -16, -12, pageJustChanged && a.prevPage == settings))
 					body.Children(func() {
-						ui.Column(c).FillWidth().FillHeight().Padding(12, 36, 36).Gap(28).Children(func() {
+						ui.Column(c).FillWidth().FillHeight().Padding(space4, pagePadding, pagePadding).Gap(space8).Children(func() {
 							switchingGame := pageJustChanged && a.prevPage != settings
 							switch a.page {
 							case arknights:
@@ -302,24 +373,10 @@ func (a *App) View(c *ui.Context) {
 				}
 			})
 		})
-		a.sidebarToggle(c, compactWidth, max(bar.Height, 28))
+		a.sidebarToggle(c, compactWidth, toggleTop)
 	})
 }
 
-func (a *App) accentAnimation(c *ui.Context) ui.Animation {
-	if c.Preferences().ReduceMotion {
-		return ui.Animation{Duration: reduceMotionFadeDuration, Ease: ui.EaseInOut}
-	}
-	dur := pageTransitionDuration
-	if a.pageKeyboard {
-		dur = pageKeyboardDuration
-	}
-	return ui.Animation{Duration: dur, Ease: drawerEase}
-}
-
-// pageTransition configures directional page/card content transitions:
-// old content fades out in the first ~30%, new content enters after ~46%.
-// Under ReduceMotion, MyGo strips Y displacement and performs a 150ms fade in place.
 func (a *App) pageTransition(c *ui.Context, enterY, exitY float32, entering bool) ui.ElementTransition {
 	var anim ui.Animation
 	switch {
@@ -331,13 +388,13 @@ func (a *App) pageTransition(c *ui.Context, enterY, exitY float32, entering bool
 		}
 	case a.pageKeyboard:
 		if entering {
-			anim = ui.Animation{Delay: 80 * time.Millisecond, Duration: 90 * time.Millisecond, Ease: drawerEase}
+			anim = ui.Animation{Delay: 75 * time.Millisecond, Duration: 85 * time.Millisecond, Ease: drawerEase}
 		} else {
-			anim = ui.Animation{Duration: 50 * time.Millisecond, Ease: ui.EaseOut}
+			anim = ui.Animation{Duration: 45 * time.Millisecond, Ease: ui.EaseOut}
 		}
 	default:
 		if entering {
-			anim = ui.Animation{Delay: 125 * time.Millisecond, Duration: 145 * time.Millisecond, Ease: drawerEase}
+			anim = ui.Animation{Delay: 120 * time.Millisecond, Duration: 140 * time.Millisecond, Ease: drawerEase}
 		} else {
 			anim = ui.Animation{Duration: 80 * time.Millisecond, Ease: ui.EaseOut}
 		}
@@ -366,72 +423,153 @@ func navItemSpan(p page, topPad, sidebarH float32) (top, bot float32) {
 	}
 }
 
-func navCapsuleDurations(keyboard bool) (leadDur, trailDelay, trailDur time.Duration) {
-	if keyboard {
-		return 125 * time.Millisecond, 12 * time.Millisecond, 158 * time.Millisecond
-	}
-	return 210 * time.Millisecond, 20 * time.Millisecond, 265 * time.Millisecond
+type sidebarIndicator struct {
+	gameTop         float32
+	gameOpacity     float32
+	settingsOpacity float32
+	reduceMotion    bool
+	rmOpacity       [3]float32
+	ready           bool
 }
 
-// navCapsuleRect computes the painted capsule box from animated top/bottom edges
-// in sidebar-local Y, applying up to ~15% orthogonal width squeeze while stretched
-// mid-travel and restoring full width as the capsule settles.
-func navCapsuleRect(sidebarRect ui.Rect, top, bot float32) ui.Rect {
-	if bot-top < navButtonHeight {
-		mid := (top + bot) / 2
-		top, bot = mid-navButtonHeight/2, mid+navButtonHeight/2
-	}
-	fullW := max(float32(0), sidebarRect.W-24)
-	stretch := max(float32(0), (bot-top)-navButtonHeight)
-	squeeze := float32(0.15) * float32(math.Tanh(float64(stretch/(navButtonHeight*0.28))))
-	capW := fullW * (1 - squeeze)
-	capX := sidebarRect.X + 12 + (fullW-capW)/2
-	return ui.Rect{X: capX, Y: sidebarRect.Y + top, W: capW, H: bot - top}
+var navReduceMotionKeys = [3]string{"nav-rm-ark", "nav-rm-end", "nav-rm-set"}
+
+// navCapsuleRect returns a fixed-height, full-width indicator pill at sidebar-local Y.
+func navCapsuleRect(sidebarRect ui.Rect, top float32) ui.Rect {
+	fullW := max(float32(0), sidebarRect.W-sidebarPadX*2)
+	return ui.Rect{X: sidebarRect.X + sidebarPadX, Y: sidebarRect.Y + top, W: fullW, H: navButtonHeight}
 }
 
-func (a *App) sidebarCapsuleSpan(sidebar ui.Element, sidebarTop float32) (top, bot float32, ready bool) {
+// sidebarIndicatorState computes crisp, non-distorting indicator motion:
+//   - Between adjacent game tabs (arknights <-> endfield): glides cleanly via a
+//     critically damped spring (no vertical stretch or horizontal width pinch).
+//   - Between the top game group and bottom settings tab: cross-fades calmly in
+//     place instead of shooting a bar across the empty sidebar spacer.
+//   - Under ReduceMotion: cross-fades every tab calmly in place with zero motion.
+func (a *App) sidebarIndicatorState(c *ui.Context, sidebar ui.Element, sidebarTop float32) sidebarIndicator {
+	isSettings := a.page == settings
+	if !isSettings {
+		a.navLastGame = a.page
+	}
+
+	reduceMotion := c.Preferences().ReduceMotion
+	fadeDur := navCrossFadeDuration
+	if reduceMotion {
+		fadeDur = reduceMotionFadeDuration
+	}
+
+	gameTargetAlpha := float32(1)
+	settingsTargetAlpha := float32(0)
+	if isSettings {
+		gameTargetAlpha = 0
+		settingsTargetAlpha = 1
+	}
+
+	var rmTargets [3]float32
+	if int(a.page) >= 0 && int(a.page) < len(rmTargets) {
+		rmTargets[a.page] = 1
+	}
+
 	sidebarH := sidebar.LayoutBounds().H
 	if sidebarH <= 0 {
-		return 0, 0, false
+		a.navGameAlpha = gameTargetAlpha
+		return sidebarIndicator{
+			gameOpacity:     gameTargetAlpha,
+			settingsOpacity: settingsTargetAlpha,
+			reduceMotion:    reduceMotion,
+			rmOpacity:       rmTargets,
+			ready:           false,
+		}
 	}
-	targetTop, targetBot := navItemSpan(a.page, sidebarTop, sidebarH)
+
+	gameTargetTop, _ := navItemSpan(a.navLastGame, sidebarTop, sidebarH)
 	if !a.navInit {
-		initTop, initBot := navItemSpan(a.navLastPage, sidebarTop, sidebarH)
-		sidebar.Jump("nav-capsule-top", initTop)
-		sidebar.Jump("nav-capsule-bot", initBot)
+		sidebar.Jump("nav-game-y", gameTargetTop)
+		buttonStateFactor(sidebar, "nav-game-alpha", !isSettings, time.Nanosecond)
+		buttonStateFactor(sidebar, "nav-settings-alpha", isSettings, time.Nanosecond)
+		for i, k := range navReduceMotionKeys {
+			buttonStateFactor(sidebar, k, rmTargets[i] > 0.5, time.Nanosecond)
+		}
 		a.navInit = true
+		a.navLastPage = a.page
+		a.navGameAlpha = gameTargetAlpha
 		a.navLastSideH = sidebarH
 		a.navLastTopPad = sidebarTop
-	} else if sidebarH != a.navLastSideH || sidebarTop != a.navLastTopPad {
-		// Window resize or titlebar height change is exempt from animation.
-		oldTop, oldBot := navItemSpan(a.navLastPage, sidebarTop, sidebarH)
-		sidebar.Jump("nav-capsule-top", oldTop)
-		sidebar.Jump("nav-capsule-bot", oldBot)
+		return sidebarIndicator{
+			gameTop:         gameTargetTop,
+			gameOpacity:     gameTargetAlpha,
+			settingsOpacity: settingsTargetAlpha,
+			reduceMotion:    reduceMotion,
+			rmOpacity:       rmTargets,
+			ready:           true,
+		}
+	}
+
+	// Window resize or titlebar height change snaps without animating.
+	if sidebarH != a.navLastSideH || sidebarTop != a.navLastTopPad {
+		sidebar.Jump("nav-game-y", gameTargetTop)
 		a.navLastSideH = sidebarH
 		a.navLastTopPad = sidebarTop
 	}
+
+	// When returning from Settings to a different game after the game pill has
+	// faded out, snap it invisibly onto the target before fading it in place.
 	if a.page != a.navLastPage {
-		a.navLeadIsBot = a.page > a.navLastPage
+		if a.navLastPage == settings && !isSettings && a.navGameAlpha <= 0.05 {
+			sidebar.Jump("nav-game-y", gameTargetTop)
+		}
 		a.navLastPage = a.page
 	}
-	leadDur, trailDelay, trailDur := navCapsuleDurations(a.navKeyboard)
-	leadAnim := ui.Animation{Duration: leadDur, Ease: drawerEase}
-	trailAnim := ui.Animation{Duration: trailDur, Delay: trailDelay, Ease: drawerEase}
-	topAnim, botAnim := leadAnim, trailAnim
-	if a.navLeadIsBot {
-		topAnim, botAnim = trailAnim, leadAnim
+
+	if reduceMotion {
+		gameTop := sidebar.Jump("nav-game-y", gameTargetTop)
+		sidebar.AnimateColor("nav-game-alpha", ui.Color{R: 255, G: 255, B: 255, A: uint8(gameTargetAlpha * 255)}, ui.Animation{Duration: time.Nanosecond})
+		sidebar.AnimateColor("nav-settings-alpha", ui.Color{R: 255, G: 255, B: 255, A: uint8(settingsTargetAlpha * 255)}, ui.Animation{Duration: time.Nanosecond})
+		a.navGameAlpha = gameTargetAlpha
+		var rmOpacity [3]float32
+		for i, k := range navReduceMotionKeys {
+			rmOpacity[i] = buttonStateFactor(sidebar, k, rmTargets[i] > 0.5, fadeDur)
+		}
+		return sidebarIndicator{
+			gameTop:         gameTop,
+			gameOpacity:     gameTargetAlpha,
+			settingsOpacity: settingsTargetAlpha,
+			reduceMotion:    true,
+			rmOpacity:       rmOpacity,
+			ready:           true,
+		}
 	}
-	top = sidebar.AnimateTo("nav-capsule-top", targetTop, topAnim)
-	bot = sidebar.AnimateTo("nav-capsule-bot", targetBot, botAnim)
-	return top, bot, true
+
+	for i, k := range navReduceMotionKeys {
+		buttonStateFactor(sidebar, k, rmTargets[i] > 0.5, time.Nanosecond)
+	}
+	springDur := navSlideSpringDuration
+	if a.navKeyboard {
+		springDur = navSlideKeyboardDuration
+	}
+	gameTop := sidebar.AnimateTo("nav-game-y", gameTargetTop, ui.Animation{
+		Spring: ui.SpringOptions{Duration: springDur, Bounce: 0},
+	})
+	gameAlpha := buttonStateFactor(sidebar, "nav-game-alpha", !isSettings, fadeDur)
+	settingsAlpha := buttonStateFactor(sidebar, "nav-settings-alpha", isSettings, fadeDur)
+	a.navGameAlpha = gameAlpha
+	return sidebarIndicator{
+		gameTop:         gameTop,
+		gameOpacity:     gameAlpha,
+		settingsOpacity: settingsAlpha,
+		reduceMotion:    false,
+		rmOpacity:       rmTargets,
+		ready:           true,
+	}
 }
 
-// TitleBar.Left ends at the zoom button's right edge, without trailing padding.
+// compactSidebarWidth rounds traffic-light clearance onto the 8px grid so
+// collapsed width, toggle offset, and icon centering all land on exact 4px multiples.
 func compactSidebarWidth(trafficLightsRight float32) float32 {
 	if trafficLightsRight <= 0 {
 		trafficLightsRight = 70
 	}
-	return trafficLightsRight + 12
+	return max(float32(collapsedSidebarWidth), ceilTo8(trafficLightsRight+space3))
 }
 
 func (a *App) sidebarToggle(c *ui.Context, compactWidth, top float32) {
@@ -440,8 +578,9 @@ func (a *App) sidebarToggle(c *ui.Context, compactWidth, top float32) {
 	if a.collapsed {
 		label = "展开侧边栏"
 	}
-	button := ui.ButtonBase(c.Key("toggle-sidebar")).Absolute().Left((compactWidth-32)/2).Top(top).
-		Size(32, 32).Label(label)
+	button := ui.ButtonBase(c.Key("toggle-sidebar")).Absolute().
+		Left((compactWidth-sidebarToggleSize)/2).Top(top).
+		Size(sidebarToggleSize, sidebarToggleSize).Label(label)
 	keyboard := button.FocusVisible()
 	button.OnClick(func() {
 		if keyboard {
@@ -451,52 +590,100 @@ func (a *App) sidebarToggle(c *ui.Context, compactWidth, top float32) {
 		a.collapsed = !a.collapsed
 		a.present()
 	})
-	a.buttonFeedbackStyle(button, t, buttonStyle{transparent: true})
+	a.buttonFeedbackStyle(button, t, buttonStyle{
+		transparent: true,
+		radius:      radiusSmall,
+	})
 	tooltip(c, button, label)
-	button.Children(func() { ui.Icon(c, sidebarIcon).Size(16, 16) })
+	button.Children(func() {
+		reiconColored(c, sidebarIcon, t.TextMuted)
+	})
 }
 
 func (a *App) navigation(c *ui.Context, key, label string, destination page, icon *ui.SVG, width float32) {
 	t := c.Theme()
 	selected := a.page == destination
-	iconPadding := max(0, (compactSidebarWidth(c.TitleBar().Left)-24)/2-12)
+	iconPadding := max(float32(0), (compactSidebarWidth(c.TitleBar().Left)-iconFrameSize)/2-sidebarPadX)
 	button := ui.ButtonBase(c.Key(key)).FillWidth().Height(navButtonHeight).Padding(0, iconPadding).
-		Gap(12).Clip().Label(label).Selected(selected)
+		Gap(space3).Justify(ui.Start).Clip().Label(label).Selected(selected).
+		Radius(radiusMedium).Border(0, ui.Transparent).FocusRing(false).Cursor(ui.CursorPointer)
 	keyboard := button.FocusVisible()
 	button.OnClick(func() { a.navigateInput(destination, keyboard) })
 	if a.collapsed {
 		tooltip(c, button, label)
 	}
-	// Under ReduceMotion, per-button fade/color switch replaces the sliding capsule.
-	a.buttonFeedbackStyle(button, t, buttonStyle{
-		selected:    selected && c.Preferences().ReduceMotion,
-		transparent: true,
-		noBorder:    true,
-	})
-	button.Children(func() {
-		ui.Icon(c, icon).Size(24, 24).Shrink(0)
-		// Fixed text geometry prevents squeezed glyphs while the sidebar clips.
-		text := ui.Text(c, label).FontSize(fontBody).SingleLine().Width(144).Shrink(0).
-			Opacity(min(1, max(0, (width-100)/132)))
-		if selected {
-			text.Bold()
+
+	// Keep the selected tab's own background transparent so it never clashes with
+	// the sliding/cross-fading sidebar indicator pill underneath.
+	hoverAlpha := float32(0.045)
+	pressAlpha := float32(0.085)
+	if t.Dark {
+		hoverAlpha = 0.065
+		pressAlpha = 0.11
+	}
+	targetBg := ui.Transparent
+	bgDur := buttonHoverDuration
+	if selected {
+		bgDur = time.Nanosecond
+	} else if button.Pressed() {
+		targetBg = t.Text.Alpha(pressAlpha)
+	} else if button.Hovered() {
+		targetBg = t.Text.Alpha(hoverAlpha)
+	}
+	bg := button.AnimateColor("nav-bg", targetBg, ui.Animation{Duration: bgDur, Ease: ui.EaseOut})
+	button.Background(bg)
+
+	targetText := t.TextMuted
+	if selected || button.Hovered() || button.Pressed() {
+		targetText = t.Text
+	}
+	textColor := button.AnimateColor("nav-fg", targetText, ui.Animation{Duration: navCrossFadeDuration, Ease: ui.EaseOut})
+	button.TextColor(textColor)
+
+	focused := button.FocusVisible()
+	button.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		if focused {
+			p.Stroke(ui.Rect{X: r.X - 2, Y: r.Y - 2, W: r.W + 4, H: r.H + 4}, t.Focus, radiusMedium+2, 1.5)
 		}
 	})
+
+	button.Children(func() {
+		reiconColored(c, icon, textColor)
+		ui.Text(c, label).FontSize(fontBody).FontWeight(weightMedium).TextColor(textColor).
+			SingleLine().Width(148).Shrink(0).
+			Opacity(min(1, max(0, (width-104)/136)))
+	})
+}
+
+func (a *App) intentOpacity(c *ui.Context, host ui.Element, key string, active bool) float32 {
+	target := float32(0)
+	if active {
+		target = 1
+	}
+	dur := intentRevealDuration
+	if c.Preferences().ReduceMotion {
+		dur = reduceMotionFadeDuration
+	}
+	return host.AnimateTo(key, target, ui.Animation{Duration: dur, Ease: ui.EaseOut})
 }
 
 func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool) {
 	t := c.Theme()
-	colors := radixPalette(*t)
+	colors := applePalette(*t)
 	cardAnimDur := cardResizeDuration
 	if a.pageKeyboard {
 		cardAnimDur = cardResizeKeyboardDuration
 	}
-	// Anchor launch-card inside a right-aligned wrapper so sidebar width changes
-	// never cause parent-relative X lag on launch-card's position/size transition.
-	ui.Column(c.Key("launch-card-anchor")).FillWidth().MaxWidth(460).AlignSelf(ui.End).
+	now := c.Now()
+	scrollActive := a.cardScrollUntil.After(now)
+	if scrollActive {
+		c.After(a.cardScrollUntil.Sub(now))
+	}
+
+	ui.Column(c.Key("launch-card-anchor")).FillWidth().MaxWidth(launchCardMaxWidth).AlignSelf(ui.End).
 		FillHeight().Justify(ui.End).Children(func() {
-		card := ui.Column(c.Key("launch-card")).Label("游戏启动卡片").FillWidth().
-			Padding(panelInset).Radius(panelRadius).Background(a.materialTint(colors.panel, .4)).Border(hairline, colors.divider).
+		card := ui.Column(c.Key("launch-card")).Bind(&a.launchCardHandle).Label("游戏启动卡片").FillWidth().
+			Padding(panelInset).Radius(panelRadius).Background(a.materialTint(colors.cardPanel, .86)).
 			Transition(ui.ElementTransition{
 				Position: true,
 				Size:     true,
@@ -508,29 +695,41 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 					a.glass(GlassCard, r, panelRadius, t.Dark)
 				}
 			})
+
+		cardIntent := card.Hovered() || card.FocusWithin() || a.launchMenu.open || scrollActive
+		secondaryOpacity := a.intentOpacity(c, card, "launch-secondary-opacity", cardIntent)
+
 		card.Children(func() {
-			enterY, exitY := float32(-10), float32(-8)
+			enterY, exitY := float32(-8), float32(-8)
 			if a.page == endfield {
-				enterY, exitY = 10, 8
+				enterY, exitY = 8, 8
 			}
-			ui.Column(c.Key(gameContentKey(a.page))).FillWidth().Gap(12).
+			ui.Column(c.Key(gameContentKey(a.page))).FillWidth().Gap(space5).
 				Transition(a.pageTransition(c, enterY, exitY, switchingGame)).
 				Children(func() {
-					ui.Row(c).Gap(12).AlignItems(ui.Center).Padding(4).Children(func() {
-						ui.Icon(c, icon).Size(24, 24).Shrink(0)
-						ui.Text(c, title).Label("当前游戏").FontSize(fontTitle).Bold()
-					})
-					if a.page == arknights {
-						a.channelSelector(c)
-					}
 					launchReady := a.downloads[a.selectedGame()].Stage == "completed"
+					ui.Row(c).FillWidth().Gap(space3).AlignItems(ui.Center).Children(func() {
+						reiconColored(c, icon, t.Text)
+						ui.Text(c, title).Label("当前游戏").FontSize(fontTitle).FontWeight(weightSemibold).TextColor(t.Text).SingleLine()
+						if a.page == arknights {
+							ui.Box(c).Width(space1).Shrink(0)
+							a.channelPill(c)
+						}
+						ui.Spacer(c).PassThrough()
+						a.launchOptionsTrigger(c, secondaryOpacity)
+					})
+					if a.page == arknights && a.channelSaveError != "" {
+						message := ui.Text(c, "渠道选择未保存，重启后可能恢复原选择").
+							FontSize(fontBody).FontWeight(weightRegular).TextColor(t.Danger)
+						tooltip(c, message, a.channelSaveError)
+					}
 					a.runtimeDetails(c, false)
 					if launchReady {
-						a.launchDetails(c)
+						a.launchDetails(c, secondaryOpacity)
 					} else {
 						a.downloadDetails(c)
 					}
-					ui.Row(c.Key("launch-actions")).FillWidth().Gap(8).PassThrough().
+					ui.Row(c.Key("launch-actions")).FillWidth().Gap(space3).AlignItems(ui.Center).PassThrough().
 						Transition(ui.ElementTransition{
 							Position: true,
 							Duration: cardAnimDur,
@@ -538,20 +737,209 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 						}).
 						Children(func() {
 							if launchReady {
-								a.launchButtons(c)
+								a.launchButtons(c, secondaryOpacity)
 								return
 							}
 							a.downloadButton(c)
-							a.launchPreviousVersion(c)
-							a.fullUpdateButton(c)
+							a.launchPreviousVersion(c, secondaryOpacity)
+							a.fullUpdateButton(c, secondaryOpacity)
 							ui.Spacer(c).PassThrough()
 							if a.page == endfield && a.videoAvailable {
-								a.playback(c)
+								a.playback(c, secondaryOpacity)
 							}
 						})
 				})
 		})
 	})
+
+	a.renderDesktopMenu(c, "launch-options-menu", &a.launchMenu, a.launchCardHandle.Bounds(c), a.launchMenuItems())
+}
+
+func (a *App) launchOptionsTrigger(c *ui.Context, opacity float32) {
+	t := c.Theme()
+	btn := ui.ButtonBase(c.Key("launch-options")).Bind(&a.launchMenu.triggerHandle).
+		Size(iconButtonSize, iconButtonSize).Label("更多选项").Opacity(opacity).
+		OnClick(func() {
+			a.launchMenu.toggle(c.Now())
+		})
+	a.buttonFeedbackStyle(btn, t, buttonStyle{
+		selected:    a.launchMenu.open,
+		transparent: true,
+		radius:      radiusSmall,
+	})
+	tooltip(c, btn, "更多选项")
+	btn.Children(func() {
+		iconColor := t.TextMuted
+		if a.launchMenu.open || btn.Hovered() || btn.Pressed() {
+			iconColor = t.Text
+		}
+		reiconColored(c, moreIcon, iconColor)
+	})
+}
+
+func (a *App) launchMenuItems() []desktopMenuItem {
+	game := a.selectedGame()
+	modeState := a.LaunchMode(game)
+	busy := a.GameBusy(game)
+	launchReady := a.downloads[game].Stage == "completed"
+	isAutomation := modeState.Mode == "automation"
+
+	items := []desktopMenuItem{
+		{
+			key:      "mode",
+			label:    "启动模式",
+			icon:     cpuIcon,
+			disabled: busy,
+			children: []desktopMenuItem{
+				{
+					key:      "mode-normal",
+					label:    "正常游玩",
+					checked:  !isAutomation,
+					disabled: busy,
+					onSelect: func() { a.selectLaunchMode(game, "normal", modeState.Resolution) },
+				},
+				{
+					key:      "mode-automation",
+					label:    "MAA",
+					checked:  isAutomation,
+					disabled: busy,
+					onSelect: func() { a.selectLaunchMode(game, "automation", modeState.Resolution) },
+				},
+			},
+		},
+		{
+			key:      "resolution",
+			label:    "窗口分辨率",
+			icon:     monitorIcon,
+			disabled: busy,
+			children: []desktopMenuItem{
+				{
+					key:      "res-720",
+					label:    "1280×720",
+					checked:  isAutomation && modeState.Resolution == "1280x720",
+					disabled: busy,
+					onSelect: func() { a.selectLaunchMode(game, "automation", "1280x720") },
+				},
+				{
+					key:      "res-1080",
+					label:    "1920×1080",
+					checked:  isAutomation && modeState.Resolution == "1920x1080",
+					disabled: busy,
+					onSelect: func() { a.selectLaunchMode(game, "automation", "1920x1080") },
+				},
+				{
+					key:      "res-1440",
+					label:    "2560×1440",
+					checked:  isAutomation && modeState.Resolution == "2560x1440",
+					disabled: busy,
+					onSelect: func() { a.selectLaunchMode(game, "automation", "2560x1440") },
+				},
+			},
+		},
+	}
+
+	if a.page == arknights {
+		items = append(items, desktopMenuItem{
+			key:   "channel",
+			label: "游戏渠道",
+			icon:  layerIcon,
+			children: []desktopMenuItem{
+				{
+					key:     "channel-official",
+					label:   "官服",
+					checked: a.arknightsChannel == 0,
+					onSelect: func() {
+						a.arknightsChannel = 0
+						if a.onSelectChannel != nil {
+							a.onSelectChannel(a.selectedGame())
+						}
+					},
+				},
+				{
+					key:     "channel-bilibili",
+					label:   "B 服",
+					checked: a.arknightsChannel == 1,
+					onSelect: func() {
+						a.arknightsChannel = 1
+						if a.onSelectChannel != nil {
+							a.onSelectChannel(a.selectedGame())
+						}
+					},
+				},
+			},
+		})
+	}
+
+	if a.page == endfield && a.videoAvailable {
+		items = append(items, desktopMenuItem{
+			key:   "video",
+			label: "背景视频",
+			icon:  playIcon,
+			children: []desktopMenuItem{
+				{
+					key:     "video-play",
+					label:   "播放背景",
+					checked: !a.videoPaused,
+					onSelect: func() {
+						a.videoPaused = false
+						a.present()
+					},
+				},
+				{
+					key:     "video-pause",
+					label:   "暂停背景",
+					checked: a.videoPaused,
+					onSelect: func() {
+						a.videoPaused = true
+						a.present()
+					},
+				},
+			},
+		})
+	}
+
+	dirChildren := []desktopMenuItem{
+		{
+			key:      "dir-open",
+			label:    "打开游戏目录",
+			icon:     folderIcon,
+			disabled: !launchReady || a.onOpenDownload == nil,
+			onSelect: func() {
+				if a.onOpenDownload != nil {
+					a.onOpenDownload(game)
+				}
+			},
+		},
+	}
+	if a.launches[game].LogPath != "" {
+		dirChildren = append(dirChildren, desktopMenuItem{
+			key:      "dir-log",
+			label:    "查看启动日志",
+			icon:     documentIcon,
+			disabled: a.onOpenLaunchLog == nil,
+			onSelect: func() {
+				if a.onOpenLaunchLog != nil {
+					a.onOpenLaunchLog(game)
+				}
+			},
+		})
+	}
+	dirChildren = append(dirChildren, desktopMenuItem{
+		key:   "dir-settings",
+		label: "下载目录设置",
+		icon:  settingsIcon,
+		onSelect: func() {
+			a.navigate(settings)
+		},
+	})
+	items = append(items, desktopMenuItem{
+		key:      "files",
+		label:    "目录与日志",
+		icon:     folderIcon,
+		children: dirChildren,
+	})
+
+	return items
 }
 
 func (a *App) glass(kind GlassKind, rect ui.Rect, radius float32, dark bool) {
@@ -571,7 +959,7 @@ type buttonStyle struct {
 	selected    bool
 	primary     bool
 	transparent bool
-	noBorder    bool
+	radius      float32
 }
 
 func buttonStateFactor(button ui.Element, key string, active bool, dur time.Duration) float32 {
@@ -582,22 +970,20 @@ func buttonStateFactor(button ui.Element, key string, active bool, dur time.Dura
 	return float32(button.AnimateColor(key, target, ui.Animation{Duration: dur, Ease: ui.EaseInOut}).A) / 255
 }
 
-// buttonFeedback keeps the native accessibility and keyboard behavior of ButtonBase.
+// buttonFeedback keeps native accessibility and keyboard behavior with borderless Apple surfaces.
 func (a *App) buttonFeedback(button ui.Element, t *ui.Theme, selected, primary bool) {
 	a.buttonFeedbackStyle(button, t, buttonStyle{selected: selected, primary: primary})
 }
 
 func (a *App) buttonFeedbackStyle(button ui.Element, t *ui.Theme, style buttonStyle) {
-	colors := radixPalette(*t)
-	restFill, selFill, hoverFill, pressFill := t.Surface, t.SurfacePressed, t.SurfaceHover, t.SurfacePressed
-	restBorder, hoverBorder, pressBorder := t.Border, colors.borderHover, colors.borderHover
+	colors := applePalette(*t)
+	restFill, selFill, hoverFill, pressFill := t.Surface, colors.itemActive, t.SurfaceHover, t.SurfacePressed
 	text := t.Text
 	if style.transparent {
-		restFill, restBorder = ui.Transparent, ui.Transparent
+		restFill = ui.Transparent
 	}
 	if style.primary {
 		restFill, selFill, hoverFill, pressFill = t.Accent, t.Accent, t.AccentHover, t.AccentPressed
-		restBorder, hoverBorder, pressBorder = t.Accent, t.AccentHover, t.AccentPressed
 		text = t.AccentText
 	}
 
@@ -610,28 +996,32 @@ func (a *App) buttonFeedbackStyle(button ui.Element, t *ui.Theme, style buttonSt
 	fill = mixColorPremul(fill, hoverFill, hoverK)
 	fill = mixColorPremul(fill, pressFill, pressK)
 
-	borderW := float32(hairline)
-	border := ui.Transparent
-	if style.noBorder {
-		borderW = 0
-	} else {
-		border = mixColorPremul(restBorder, hoverBorder, hoverK)
-		border = mixColorPremul(border, pressBorder, pressK)
+	radius := style.radius
+	if radius <= 0 {
+		radius = radiusMedium
+	}
+	if disabled {
+		if style.primary {
+			fill = t.Surface
+			text = t.TextMuted
+		} else {
+			text = t.TextMuted
+		}
 	}
 
-	button.Radius(controlRadius).Background(fill).TextColor(text).Border(borderW, border).FocusRing(false)
+	button.Radius(radius).Background(fill).TextColor(text).Border(0, ui.Transparent).FocusRing(false)
 	if !disabled {
 		button.Cursor(ui.CursorPointer)
 	}
 	focused := button.FocusVisible()
 	button.DrawOver(func(p *ui.Painter, r ui.Rect) {
 		if focused {
-			p.Stroke(ui.Rect{X: r.X - 2, Y: r.Y - 2, W: r.W + 4, H: r.H + 4}, t.Focus, controlRadius+2, hairline)
+			p.Stroke(ui.Rect{X: r.X - 2, Y: r.Y - 2, W: r.W + 4, H: r.H + 4}, t.Focus, radius+2, 1.5)
 		}
 	})
 }
 
-func (a *App) playback(c *ui.Context) {
+func (a *App) playback(c *ui.Context, opacity float32) {
 	t := c.Theme()
 	label, icon := "暂停视频背景", pauseIcon
 	if a.videoPaused {
@@ -640,57 +1030,141 @@ func (a *App) playback(c *ui.Context) {
 	if c.Preferences().ReduceMotion {
 		label = "已按系统设置暂停背景"
 	}
-	button := ui.ButtonBase(c.Key("toggle-video")).Size(40, 40).Label(label).
+	button := ui.ButtonBase(c.Key("toggle-video")).Size(actionButtonHeight, actionButtonHeight).Label(label).
+		Opacity(opacity).
 		Disabled(c.Preferences().ReduceMotion).
 		OnClick(func() { a.videoPaused = !a.videoPaused; a.present() })
-	a.buttonFeedback(button, t, false, false)
+	a.buttonFeedbackStyle(button, t, buttonStyle{
+		transparent: true,
+		radius:      radiusMedium,
+	})
 	tooltip(c, button, label)
 	iconAnim := ui.Animation{Duration: playbackIconDuration, Ease: drawerEase}
 	if c.Preferences().ReduceMotion {
 		iconAnim = ui.Animation{Duration: reduceMotionFadeDuration, Ease: ui.EaseInOut}
 	}
 	button.Children(func() {
-		ui.Icon(c.Key("toggle-video-icon"), icon).Size(18, 18).
-			ContentTransition(ui.ContentTransition{Animation: &iconAnim})
+		reiconTransition(c, "toggle-video-icon", icon, iconAnim)
 	})
 }
 
-func (a *App) settings(c *ui.Context) {
+func statusDot(c *ui.Context, color ui.Color) {
+	ui.Box(c).Size(space2, space2).Shrink(0).Radius(space1).Background(color)
+}
+
+func (a *App) settingsGroup(c *ui.Context, key, title string, build func()) {
 	t := c.Theme()
-	ui.Text(c, "设置").FontSize(fontTitle).Bold()
-	a.updateSettings(c)
-	ui.Column(c.Key("runtime-settings")).FillWidth().MaxWidth(640).Gap(12).Children(func() {
-		ui.Text(c, "游戏运行环境").FontSize(fontBody).Bold()
-		a.runtimeDetails(c, true)
-		a.runtimeActions(c)
-		a.runtimeRepairAction(c)
+	ui.Column(c.Key(key)).FillWidth().MaxWidth(settingsMaxWidth).Gap(space4).Children(func() {
+		ui.Text(c, title).FontSize(fontTitle).FontWeight(weightBold).TextColor(t.Text)
+		ui.Column(c).FillWidth().Gap(space4).Children(build)
 	})
-	a.automationSettings(c)
-	ui.Column(c).FillWidth().MaxWidth(640).Gap(16).Children(func() {
-		ui.Text(c, "游戏下载目录").FontSize(fontBody).Bold()
-		path := a.downloadDirectory
-		if path == "" {
-			path = "未选择目录"
-		}
-		label := "选择下载目录"
-		if a.downloadDirectory != "" {
-			label = "更改目录"
-		}
-		if a.directoryBusy {
-			label = "正在检查目录"
-		}
-		ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Center).Children(func() {
-			location := ui.Text(c, path).FillWidth().SingleLine().FontSize(fontBody).TextColor(t.TextMuted)
-			tooltip(c, location, path)
-			button := ui.ButtonBase(c.Key("choose-directory")).Height(40).Padding(0, 16).Label(label).
-				Disabled(a.directoryBusy || a.onChooseDirectory == nil).OnClick(func() { a.onChooseDirectory() })
-			a.buttonFeedback(button, t, false, true)
-			tooltip(c, button, "选择原目录可继续下载；更改目录不会移动文件")
-			button.Children(func() { ui.Text(c, label).FontSize(fontBody) })
+}
+
+func (a *App) settingsModuleSeparator(c *ui.Context, key string) {
+	t := c.Theme()
+	lineColor := ui.Hex("#181818").Alpha(.08)
+	if t.Dark {
+		lineColor = ui.Hex("#ffffff").Alpha(.09)
+	}
+	ui.Box(c.Key(key)).FillWidth().MaxWidth(settingsMaxWidth).Padding(space8, 0).Children(func() {
+		ui.Box(c).FillWidth().Height(1).Background(lineColor)
+	})
+}
+
+func (a *App) settingsRow(
+	c *ui.Context,
+	key string,
+	label string,
+	value func(),
+	action func(),
+	extra func(),
+) {
+	t := c.Theme()
+	ui.Column(c.Key(key)).FillWidth().MinHeight(settingsRowMinHeight).
+		Justify(ui.Center).Gap(space2).Children(func() {
+		ui.Row(c).FillWidth().Gap(space6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, label).Width(settingsLabelWidth).Shrink(0).
+				FontSize(fontBodyLg).FontWeight(weightMedium).TextColor(t.Text).SingleLine()
+			ui.Column(c).Grow(1).Gap(space1).Children(value)
+			if action != nil {
+				action()
+			}
 		})
-		if a.directoryError != "" {
-			message := ui.Text(c, "无法使用此目录").FontSize(fontSmall).TextColor(t.Danger)
+		if extra != nil {
+			ui.Column(c).FillWidth().Padding(0, 0, 0, settingsLabelWidth+space6).Gap(space2).Children(extra)
+		}
+	})
+}
+
+func (a *App) directorySettings(c *ui.Context) {
+	t := c.Theme()
+	path := a.downloadDirectory
+	if path == "" {
+		path = "未选择目录"
+	}
+	label := "选择下载目录"
+	if a.downloadDirectory != "" {
+		label = "更改目录"
+	}
+	if a.directoryBusy {
+		label = "正在检查目录"
+	}
+	var extra func()
+	if a.directoryError != "" {
+		extra = func() {
+			message := ui.Text(c, "无法使用此目录").FontSize(fontBody).FontWeight(weightRegular).TextColor(t.Danger)
 			tooltip(c, message, a.directoryError)
 		}
+	}
+	a.settingsRow(c, "download-directory-settings", "游戏下载目录", func() {
+		pathColor := t.Text
+		if a.downloadDirectory == "" {
+			pathColor = t.TextMuted
+		}
+		location := ui.Text(c, path).FillWidth().SingleLine().FontSize(fontBody).FontWeight(weightRegular).TextColor(pathColor)
+		tooltip(c, location, path)
+	}, func() {
+		button := ui.ButtonBase(c.Key("choose-directory")).Height(settingsButtonHeight).Padding(0, space4).
+			Gap(space2).Label(label).
+			Disabled(a.directoryBusy || a.onChooseDirectory == nil).OnClick(func() { a.onChooseDirectory() })
+		a.buttonFeedbackStyle(button, t, buttonStyle{
+			primary: a.downloadDirectory == "",
+			radius:  radiusSmall,
+		})
+		button.Children(func() {
+			reicon(c, folderIcon)
+			ui.Text(c, label).FontSize(fontBody).FontWeight(weightMedium).SingleLine()
+		})
+	}, extra)
+}
+
+func (a *App) runtimeSettings(c *ui.Context) {
+	hasExtra := a.runtime.Stage != "ready" || a.runtimeRepair.Message != "" || a.runtimeRepairBlocked() != ""
+	var extra func()
+	if hasExtra {
+		extra = func() {
+			a.runtimeActions(c)
+			a.runtimeRepairMessage(c)
+		}
+	}
+	a.settingsRow(c, "runtime-settings", "游戏运行环境", func() {
+		a.runtimeDetails(c, true)
+	}, func() {
+		a.runtimeRepairButton(c)
+	}, extra)
+}
+
+func (a *App) settings(c *ui.Context) {
+	a.settingsGroup(c, "settings-group-general", "通用", func() {
+		a.directorySettings(c)
+	})
+	a.settingsModuleSeparator(c, "settings-sep-1")
+	a.settingsGroup(c, "settings-group-runtime", "运行环境", func() {
+		a.runtimeSettings(c)
+		a.automationSettings(c)
+	})
+	a.settingsModuleSeparator(c, "settings-sep-2")
+	a.settingsGroup(c, "settings-group-about", "关于", func() {
+		a.updateSettings(c)
 	})
 }

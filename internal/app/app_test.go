@@ -211,8 +211,8 @@ func TestCompactSidebarTracksTrafficLightsWithSpacing(t *testing.T) {
 			view := ui.NewTester(a.View, 1080, 700)
 			view.SetTitleBar(ui.TitleBar{Left: lightsRight, Height: 28})
 			before, ok := view.Find("收起侧边栏")
-			if !ok || before.W != 32 || before.H != 32 || before.Y != 28 {
-				t.Fatalf("compact toggle must sit directly below the reserved traffic-light row: %+v", before)
+			if !ok || before.W != sidebarToggleSize || before.H != sidebarToggleSize || before.Y != 28 {
+				t.Fatalf("compact toggle must sit directly below the reserved traffic-light row on 4px grid: %+v", before)
 			}
 			if err := view.Click("收起侧边栏"); err != nil {
 				t.Fatal(err)
@@ -221,12 +221,9 @@ func TestCompactSidebarTracksTrafficLightsWithSpacing(t *testing.T) {
 			view.Advance(300 * time.Millisecond)
 			region, _ := view.Find("游戏导航")
 			toggle, _ := view.Find("展开侧边栏")
-			right := lightsRight
-			if right == 0 {
-				right = 70
-			}
-			if region.X+region.W-right != 12 || toggle.X+toggle.W/2 != region.W/2 {
-				t.Fatalf("sidebar must end 12pt after the last light and center its toggle: sidebar=%+v toggle=%+v", region, toggle)
+			wantW := compactSidebarWidth(lightsRight)
+			if region.W != wantW || int(region.W)%4 != 0 || toggle.X+toggle.W/2 != region.W/2 {
+				t.Fatalf("sidebar must snap to 4px grid with centered toggle: sidebar=%+v toggle=%+v wantW=%v", region, toggle, wantW)
 			}
 			if toggle.X != before.X || toggle.Y != before.Y || a.Presentation().SidebarWidth != float64(region.W) {
 				t.Fatal("toggle moved or presentation width disagreed with native traffic-light geometry")
@@ -247,8 +244,8 @@ func TestLaunchCardsStayAtBottomRight(t *testing.T) {
 			t.Fatal(err)
 		}
 		card, ok := view.Find("游戏启动卡片")
-		if !ok || card.X+card.W != 1080-36 || card.Y+card.H != 700-36 || card.W > 460 {
-			t.Fatalf("%s card is not right aligned with 36pt padding: %+v", label, card)
+		if !ok || card.X+card.W != 1080-pagePadding || card.Y+card.H != 700-pagePadding || card.W > launchCardMaxWidth {
+			t.Fatalf("%s card is not right aligned with %dpx padding: %+v", label, pagePadding, card)
 		}
 	}
 }

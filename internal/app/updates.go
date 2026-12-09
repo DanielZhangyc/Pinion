@@ -21,18 +21,20 @@ func (a *App) updateNotice(c *ui.Context) {
 		return
 	}
 	t := c.Theme()
-	ui.Column(c.Key("update-notice")).FillWidth().Padding(12, 36, 0).Children(func() {
-		ui.Row(c).FillWidth().Padding(12).Gap(12).AlignItems(ui.Center).
-			Background(t.Surface).Radius(controlRadius).Children(func() {
-			ui.Text(c, fmt.Sprintf("Pinion %s 可用", s.LatestVersion)).Grow(1).FontSize(fontBody)
+	colors := applePalette(*t)
+	ui.Column(c.Key("update-notice")).FillWidth().Padding(space4, pagePadding, 0).Gap(space2).Children(func() {
+		ui.Row(c).FillWidth().Padding(space4, space5).Gap(space3).AlignItems(ui.Center).
+			Background(a.materialTint(colors.cardPanel, .88)).Radius(radiusLarge).Children(func() {
+			ui.Text(c, fmt.Sprintf("Pinion %s 可用", s.LatestVersion)).Grow(1).
+				FontSize(fontBodyLg).FontWeight(weightMedium).TextColor(t.Text)
 			a.openUpdateButton(c)
-			button := ui.ButtonBase(c.Key("dismiss-update")).Height(36).Padding(0, 12).Label("稍后").
+			button := ui.ButtonBase(c.Key("dismiss-update")).Height(space10).Padding(0, space4).Label("稍后").
 				OnClick(func() { a.dismissedUpdate = s.LatestVersion })
-			a.buttonFeedback(button, t, false, false)
-			button.Children(func() { ui.Text(c, "稍后").FontSize(fontBody) })
+			a.buttonFeedbackStyle(button, t, buttonStyle{transparent: true, radius: radiusMedium})
+			button.Children(func() { ui.Text(c, "稍后").FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
 		})
 		if s.Error != "" {
-			ui.Text(c, s.Error).FillWidth().FontSize(fontSmall).TextColor(t.Danger)
+			ui.Text(c, s.Error).FillWidth().FontSize(fontBody).FontWeight(weightRegular).TextColor(t.Danger)
 		}
 	})
 }
@@ -40,47 +42,58 @@ func (a *App) updateNotice(c *ui.Context) {
 func (a *App) updateSettings(c *ui.Context) {
 	s := a.update
 	t := c.Theme()
-	ui.Column(c.Key("update-settings")).FillWidth().MaxWidth(640).Gap(12).Children(func() {
-		ui.Text(c, "软件更新").FontSize(fontBody).Bold()
-		version := s.CurrentVersion
-		if version == "" {
-			version = "开发版本"
-		}
-		ui.Text(c, fmt.Sprintf("Pinion %s", version)).FontSize(fontBody).TextColor(t.TextMuted)
-		status := "启动时自动检查更新"
-		switch s.Stage {
-		case "checking":
-			status = "正在检查更新…"
-		case "available":
-			status = fmt.Sprintf("发现新版本 %s", s.LatestVersion)
-		case "current":
-			status = "当前没有可用更新"
-		case "unpublished":
-			status = "暂未找到公开的正式版本"
-		case "failed":
-			status = "检查更新失败，请稍后重试"
-		}
-		ui.Text(c, status).FontSize(fontSmall).TextColor(t.TextMuted)
-		if s.Error != "" {
-			message := ui.Text(c, s.Error).FillWidth().FontSize(fontSmall).TextColor(t.Danger)
+	version := s.CurrentVersion
+	if version == "" {
+		version = "开发版本"
+	}
+	status := ""
+	statusColor := t.TextMuted
+	switch s.Stage {
+	case "checking":
+		status = "正在检查更新"
+	case "available":
+		status = fmt.Sprintf("发现新版本 %s", s.LatestVersion)
+		statusColor = accentInkColor(t.Accent, t.Dark)
+	case "current":
+		status = "当前没有可用更新"
+	case "unpublished":
+		status = "未找到正式版本"
+	case "failed":
+		status = "检查更新失败"
+		statusColor = t.Danger
+	}
+	var extra func()
+	if s.Error != "" {
+		extra = func() {
+			message := ui.Text(c, s.Error).FillWidth().FontSize(fontBody).FontWeight(weightRegular).TextColor(t.Danger)
 			tooltip(c, message, s.Error)
 		}
-		ui.Row(c).Gap(8).Children(func() {
-			button := ui.ButtonBase(c.Key("check-update")).Height(36).Padding(0, 16).Label("检查更新").
+	}
+	a.settingsRow(c, "update-settings", "软件更新", func() {
+		ui.Text(c, fmt.Sprintf("Pinion %s", version)).FontSize(fontBodyLg).FontWeight(weightRegular).TextColor(t.Text)
+		if status != "" {
+			ui.Text(c, status).FontSize(fontBody).FontWeight(weightRegular).TextColor(statusColor)
+		}
+	}, func() {
+		ui.Row(c).Gap(space2).Children(func() {
+			button := ui.ButtonBase(c.Key("check-update")).Height(settingsButtonHeight).Padding(0, space4).
+				Gap(space2).Label("检查更新").
 				Disabled(s.Stage == "checking" || a.onCheckUpdate == nil).OnClick(func() { a.onCheckUpdate() })
-			a.buttonFeedback(button, t, false, s.Stage != "available")
-			button.Children(func() { ui.Text(c, "检查更新").FontSize(fontBody) })
+			a.buttonFeedbackStyle(button, t, buttonStyle{radius: radiusSmall})
+			button.Children(func() {
+				reicon(c, refreshIcon)
+				ui.Text(c, "检查更新").FontSize(fontBody).FontWeight(weightMedium).SingleLine()
+			})
 			if s.Stage == "available" {
 				a.openUpdateButton(c)
 			}
 		})
-	})
+	}, extra)
 }
 
 func (a *App) openUpdateButton(c *ui.Context) {
-	button := ui.ButtonBase(c.Key("open-update")).Height(36).Padding(0, 16).Label("查看更新").
+	button := ui.ButtonBase(c.Key("open-update")).Height(settingsButtonHeight).Padding(0, space4).Label("查看更新").
 		Disabled(a.onOpenUpdate == nil).OnClick(func() { a.onOpenUpdate() })
-	a.buttonFeedback(button, c.Theme(), false, true)
-	tooltip(c, button, "打开 GitHub Release，查看说明并下载安装包")
-	button.Children(func() { ui.Text(c, "查看更新").FontSize(fontBody) })
+	a.buttonFeedbackStyle(button, c.Theme(), buttonStyle{primary: true, radius: radiusSmall})
+	button.Children(func() { ui.Text(c, "查看更新").FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
 }

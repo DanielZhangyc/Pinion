@@ -69,7 +69,6 @@ func actionButtonReflowTransition(c *ui.Context) ui.ElementTransition {
 		Duration: cardReflowDuration,
 		Ease:     ui.EaseInOut,
 		Position: true,
-		Size:     true,
 	}
 }
 
@@ -87,19 +86,8 @@ func actionButtonEnterExitTransition(c *ui.Context) ui.ElementTransition {
 		Ease:     ui.EaseInOut,
 		Position: true,
 		Size:     true,
-		Enter:    &ui.Motion{X: -6, Opacity: 0},
+		Enter:    &ui.Motion{X: -4, Opacity: 0},
 		Exit:     &ui.Motion{Collapse: true, Opacity: 0},
-	}
-}
-
-func cardSiblingTransition(c *ui.Context) ui.ElementTransition {
-	if c.Preferences().ReduceMotion {
-		return ui.ElementTransition{}
-	}
-	return ui.ElementTransition{
-		Duration: cardReflowDuration,
-		Ease:     ui.EaseInOut,
-		Position: true,
 	}
 }
 
@@ -142,47 +130,17 @@ func cardBlockTransition(c *ui.Context) ui.ElementTransition {
 	}
 }
 
-// segmentedCapsuleStep computes the horizontal span and vertical squeeze scale
-// for a shared sliding segmented capsule at normalized progress u in [0, 1].
-// The leading edge moves first while the trailing edge follows, stretching
-// horizontally and squeezing height by ~15% at mid-travel, restoring on settle.
-func segmentedCapsuleStep(fromLeft, fromRight, fromScaleY, toLeft, toRight, u float32) (left, right, scaleY float32) {
+// segmentedCapsuleStep computes the horizontal span for a shared sliding pill thumb
+// at normalized progress u in [0, 1], keeping fixed vertical height (no jelly squish).
+func segmentedCapsuleStep(fromLeft, fromRight, _, toLeft, toRight, u float32) (left, right, scaleY float32) {
 	u = clamp01(u)
 	if u >= 1 {
 		return toLeft, toRight, 1
 	}
-	if fromScaleY <= 0 {
-		fromScaleY = 1
-	}
-	const leadEnd = float32(0.78)
-	const trailStart = float32(0.14)
-	leadT := drawerEase(clamp01(u / leadEnd))
-	trailT := drawerEase(clamp01((u - trailStart) / (1 - trailStart)))
-	fromCenter := (fromLeft + fromRight) / 2
-	toCenter := (toLeft + toRight) / 2
-	if toCenter >= fromCenter {
-		left = lerp32(fromLeft, toLeft, trailT)
-		right = lerp32(fromRight, toRight, leadT)
-	} else {
-		left = lerp32(fromLeft, toLeft, leadT)
-		right = lerp32(fromRight, toRight, trailT)
-	}
-	minW := min(fromRight-fromLeft, toRight-toLeft) * 0.5
-	if right-left < minW {
-		mid := (left + right) / 2
-		left, right = mid-minW/2, mid+minW/2
-	}
-	oneMinusU := 1 - u
-	scaleY = oneMinusU*oneMinusU*fromScaleY + 2*oneMinusU*u*0.70 + u*u*1.0
-	return left, right, scaleY
+	eased := drawerEase(u)
+	return lerp32(fromLeft, toLeft, eased), lerp32(fromRight, toRight, eased), 1
 }
 
-// cardRevealRow builds a collapsible row inside a Gap(0) container:
-//   - When expanding, content stays hidden until ~48% progress, then fades cleanly
-//     into place while the card opens without blocking immediate test clicks.
-//   - When collapsing, the row unmounts immediately so exiting ghosts are inert
-//     and fade/collapse out during the first ~35% of the card collapse.
-//   - Under ReduceMotion, collapse and displacement are removed in favor of a 150ms fade.
 func cardRevealRow(c *ui.Context, parent ui.Element, parentMounted bool, key string, visible bool, topGap, bottomGap float32, keyboard bool, build func()) {
 	chKey := "reveal-" + key
 	target := float32(0)
@@ -207,16 +165,19 @@ func cardRevealRow(c *ui.Context, parent ui.Element, parentMounted bool, key str
 		row.Padding(topGap, 0, bottomGap, 0)
 	}
 	if !c.Preferences().ReduceMotion && progress < 1 {
-		fade := ui.EaseOut(clamp01((progress - 0.48) / 0.52))
+		fade := ui.EaseOut(clamp01((progress - 0.16) / 0.84))
 		row.Opacity(fade)
 		eased := drawerEase(clamp01(progress))
-		if dy := -6 * (1 - eased); math.Abs(float64(dy)) > 0.01 {
+		if dy := -4 * (1 - eased); math.Abs(float64(dy)) > 0.01 {
 			row.Translate(0, dy)
 		}
 	}
 	row.Children(build)
 }
 
+// segmentedControl renders a macOS-style monochrome segmented switch:
+// a quiet concentric track (12px outer radius, 4px inset) with a crisp 8px sliding thumb
+// so every option group is self-evident and keeps a strict shared left edge.
 func segmentedControl(
 	c *ui.Context,
 	key string,
@@ -233,12 +194,11 @@ func segmentedControl(
 		selected = 0
 	}
 	t := c.Theme()
-	colors := radixPalette(*t)
+	colors := applePalette(*t)
 	reduceMotion := c.Preferences().ReduceMotion
 
 	track := ui.Row(c.Key(key)).Shrink(0).AlignItems(ui.Center).
-		Padding(2).Gap(2).Radius(controlRadius+2).
-		Background(t.Surface).Border(hairline, colors.divider)
+		Padding(space1).Gap(space1).Radius(radiusMedium).Background(colors.segTrack)
 
 	st := ui.Local(track, "capsule", func() segmentedCapsuleState {
 		return segmentedCapsuleState{
@@ -252,27 +212,36 @@ func segmentedControl(
 		copy(grown, st.handles)
 		st.handles = grown
 	}
+	if !disabled {
+		if track.Shortcut(0, ui.KeyLeft) && selected > 0 {
+			st.keyboard = true
+			onSelect(selected-1, true)
+		} else if track.Shortcut(0, ui.KeyRight) && selected+1 < len(options) {
+			st.keyboard = true
+			onSelect(selected+1, true)
+		}
+	}
 
-	capsuleFill := t.SurfacePressed
-	capsuleBorder := colors.borderHover
+	paintThumb := func(p *ui.Painter, rect ui.Rect) {
+		if rect.W <= 0 || rect.H <= 0 {
+			return
+		}
+		if !t.Dark {
+			p.Shadow(rect, radiusSmall, 0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.06))
+		}
+		p.Fill(rect, colors.segThumb, radiusSmall)
+		p.Stroke(rect, colors.segThumbBorder, radiusSmall, 1)
+	}
+
 	track.Draw(func(p *ui.Painter, r ui.Rect) {
 		if selected < 0 || selected >= len(st.handles) {
 			return
 		}
 		segRect := st.handles[selected].Bounds(c)
 		if segRect.W <= 0 || segRect.H <= 0 {
-			// Exiting ghost: segment handle state was swept, so keep painting the last cached capsule
-			// as the track fades/collapses out instead of dropping the capsule on frame 1.
 			if !reduceMotion && st.initialized && st.curH > 0 && st.curRight > st.curLeft {
-				scaleY := st.curScaleY
-				if scaleY <= 0 {
-					scaleY = 1
-				}
-				capsuleH := st.curH * scaleY
-				capsuleY := r.Y + st.curTop + (st.curH-capsuleH)/2
-				capsuleRect := ui.Rect{X: r.X + st.curLeft, Y: capsuleY, W: st.curRight - st.curLeft, H: capsuleH}
-				p.Fill(capsuleRect, capsuleFill, controlRadius)
-				p.Stroke(capsuleRect, capsuleBorder, controlRadius, hairline)
+				capsuleRect := ui.Rect{X: r.X + st.curLeft, Y: r.Y + st.curTop, W: st.curRight - st.curLeft, H: st.curH}
+				paintThumb(p, capsuleRect)
 			}
 			return
 		}
@@ -305,10 +274,7 @@ func segmentedControl(
 		} else if selected != st.selected {
 			st.fromLeft = st.curLeft
 			st.fromRight = st.curRight
-			st.fromScaleY = st.curScaleY
-			if st.fromScaleY <= 0 {
-				st.fromScaleY = 1
-			}
+			st.fromScaleY = 1
 			st.toLeft = targetLeft
 			st.toRight = targetRight
 			st.startTime = now
@@ -320,7 +286,6 @@ func segmentedControl(
 			st.selected = selected
 			st.keyboard = false
 		} else {
-			// Window resize or layout reflow without selection change: keep capsule aligned without animating.
 			st.toLeft = targetLeft
 			st.toRight = targetRight
 			if !st.moving {
@@ -329,32 +294,36 @@ func segmentedControl(
 			}
 		}
 
-		left, right, scaleY := st.toLeft, st.toRight, float32(1)
+		left, right := st.toLeft, st.toRight
 		if st.moving && st.duration > 0 {
 			u := clamp01(float32(now.Sub(st.startTime)) / float32(st.duration))
 			if u >= 1 {
 				st.moving = false
 				st.curLeft, st.curRight, st.curScaleY = st.toLeft, st.toRight, 1
 			} else {
-				left, right, scaleY = segmentedCapsuleStep(st.fromLeft, st.fromRight, st.fromScaleY, st.toLeft, st.toRight, u)
-				st.curLeft, st.curRight, st.curScaleY = left, right, scaleY
+				left, right, _ = segmentedCapsuleStep(st.fromLeft, st.fromRight, 1, st.toLeft, st.toRight, u)
+				st.curLeft, st.curRight, st.curScaleY = left, right, 1
 				p.AnimationFrame()
 			}
 		}
 
-		capsuleH := targetH * scaleY
-		capsuleY := r.Y + targetTop + (targetH-capsuleH)/2
-		capsuleRect := ui.Rect{X: r.X + left, Y: capsuleY, W: max(right-left, 0), H: capsuleH}
-		p.Fill(capsuleRect, capsuleFill, controlRadius)
-		p.Stroke(capsuleRect, capsuleBorder, controlRadius, hairline)
+		capsuleRect := ui.Rect{X: r.X + left, Y: r.Y + targetTop, W: max(right-left, 0), H: targetH}
+		paintThumb(p, capsuleRect)
 	})
+
+	hoverFill := t.Text.Alpha(.045)
+	pressFill := t.Text.Alpha(.08)
+	if t.Dark {
+		hoverFill = t.Text.Alpha(.065)
+		pressFill = t.Text.Alpha(.11)
+	}
 
 	track.Children(func() {
 		for i, opt := range options {
 			idx := i
 			isSelected := idx == selected
 			btn := ui.ButtonBase(c.Key(opt.key)).Bind(&st.handles[idx]).
-				Height(height).Padding(0, padX).Radius(controlRadius).
+				Height(height).Padding(0, padX).Radius(radiusSmall).
 				Label(opt.label).Selected(isSelected).Disabled(disabled).FocusRing(false)
 			keyboard := btn.FocusVisible()
 			btn.OnClick(func() {
@@ -367,33 +336,23 @@ func segmentedControl(
 				btn.Cursor(ui.CursorPointer)
 			}
 
-			var targetBg, targetBorder ui.Color
 			if reduceMotion {
+				var targetBg ui.Color
 				if isSelected {
-					targetBg, targetBorder = t.SurfacePressed, colors.borderHover
+					targetBg = colors.segThumb
 				} else if btn.Pressed() {
-					targetBg, targetBorder = t.SurfacePressed, ui.Transparent
+					targetBg = pressFill
 				} else if btn.Hovered() {
-					targetBg, targetBorder = t.SurfaceHover, ui.Transparent
-				} else {
-					targetBg, targetBorder = ui.Transparent, ui.Transparent
-				}
-				colorAnim := ui.Animation{Duration: cardReducedMotionDuration, Ease: ui.EaseInOut}
-				bg := btn.AnimateColor("seg-bg", targetBg, colorAnim)
-				border := btn.AnimateColor("seg-border", targetBorder, colorAnim)
-				btn.Background(bg).Border(hairline, border)
-			} else {
-				if isSelected {
-					targetBg = ui.Transparent
-				} else if btn.Pressed() {
-					targetBg = t.SurfacePressed.Alpha(0.6)
-				} else if btn.Hovered() {
-					targetBg = t.SurfaceHover
+					targetBg = hoverFill
 				} else {
 					targetBg = ui.Transparent
 				}
-				bg := btn.AnimateColor("seg-bg", targetBg, ui.Animation{Duration: segmentHoverDuration, Ease: ui.EaseInOut})
+				bg := btn.AnimateColor("seg-bg", targetBg, ui.Animation{Duration: cardReducedMotionDuration, Ease: ui.EaseInOut})
 				btn.Background(bg).Border(0, ui.Transparent)
+			} else {
+				// Keep segment buttons transparent so no lingering gray hover/press rectangle
+				// clashes with the sliding white thumb mid-transition (hover feedback is via text contrast).
+				btn.Background(ui.Transparent).Border(0, ui.Transparent)
 			}
 
 			targetText := t.TextMuted
@@ -406,12 +365,12 @@ func segmentedControl(
 			focused := btn.FocusVisible()
 			btn.DrawOver(func(p *ui.Painter, r ui.Rect) {
 				if focused {
-					p.Stroke(ui.Rect{X: r.X - 2, Y: r.Y - 2, W: r.W + 4, H: r.H + 4}, t.Focus, controlRadius+2, hairline)
+					p.Stroke(ui.Rect{X: r.X - 2, Y: r.Y - 2, W: r.W + 4, H: r.H + 4}, t.Focus, radiusSmall+2, 1.5)
 				}
 			})
 			tooltip(c, btn, opt.tooltip)
 			btn.Children(func() {
-				ui.Text(c, opt.label).FontSize(fontSmall).FontWeight(500).SingleLine()
+				ui.Text(c, opt.label).FontSize(fontBody).FontWeight(weightMedium).SingleLine()
 			})
 		}
 	})
@@ -486,35 +445,60 @@ func (a *App) GameLaunchable(game string) bool {
 	return s.Stage == "completed" || s.Updating && (s.Stage == "ready" || s.Stage == "paused" || s.Stage == "failed")
 }
 
-func (a *App) launchDetails(c *ui.Context) {
+func (a *App) launchDetails(c *ui.Context, secondaryOpacity float32) {
 	game := a.selectedGame()
 	s := a.launches[game]
-	details := ui.Column(c.Key("launch-details-" + game)).FillWidth().Gap(0).Transition(cardSiblingTransition(c))
+	details := ui.Column(c.Key("launch-details-" + game)).FillWidth().Gap(0)
 	mounted := ui.Local(details, "mounted", func() bool { return false })
 	wasMounted := *mounted
 	details.Children(func() {
 		a.gameUpdateDetailsIn(c, details, wasMounted)
 		a.launchModeControls(c)
-		cardRevealRow(c, details, wasMounted, "launch-failure-"+game, s.Stage == "failed", 12, 0, false, func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				failure := ui.Text(c, "启动失败").FillWidth().FontSize(fontBody).TextColor(c.Theme().Danger)
+		cardRevealRow(c, details, wasMounted, "launch-failure-"+game, s.Stage == "failed", space4, 0, false, func() {
+			ui.Row(c).FillWidth().Gap(space3).AlignItems(ui.Center).Children(func() {
+				failure := ui.Text(c, "启动失败").Grow(1).FontSize(fontBody).FontWeight(weightMedium).TextColor(c.Theme().Danger)
 				tooltip(c, failure, s.Error)
 				if s.LogPath != "" {
-					button := ui.ButtonBase(c.Key("open-launch-log")).Height(40).Padding(0, 12).
-						Label("查看日志").Disabled(a.onOpenLaunchLog == nil).OnClick(func() { a.onOpenLaunchLog(game) }).
+					button := ui.ButtonBase(c.Key("open-launch-log")).Height(space10).Padding(0, space3).
+						Gap(space2).Label("查看日志").Disabled(a.onOpenLaunchLog == nil).
+						OnClick(func() { a.onOpenLaunchLog(game) }).
 						Transition(actionButtonEnterExitTransition(c))
 					a.buttonFeedback(button, c.Theme(), false, false)
-					button.Children(func() { ui.Text(c, "查看日志").FontSize(fontBody) })
+					button.Children(func() {
+						reicon(c, documentIcon)
+						ui.Text(c, "查看日志").FontSize(fontBody).FontWeight(weightMedium).SingleLine()
+					})
 				}
 			})
 		})
 		detail := a.downloads[game].Error
-		cardRevealRow(c, details, wasMounted, "launch-dir-error-"+game, detail != "", 12, 0, false, func() {
-			failure := ui.Text(c, "无法打开目录").FontSize(fontBody).TextColor(c.Theme().Danger)
+		cardRevealRow(c, details, wasMounted, "launch-dir-error-"+game, detail != "", space3, 0, false, func() {
+			failure := ui.Text(c, "无法打开目录").FontSize(fontBody).FontWeight(weightRegular).TextColor(c.Theme().Danger)
 			tooltip(c, failure, detail)
 		})
 	})
 	*mounted = true
+	_ = secondaryOpacity
+}
+
+func (a *App) launchModePill(c *ui.Context, game string) {
+	modeState := a.LaunchMode(game)
+	busy := a.GameBusy(game)
+	selectedMode := 0
+	if modeState.Mode == "automation" {
+		selectedMode = 1
+	}
+	segmentedControl(c, "seg-mode-"+game, selectedMode, space8, space3, busy, []segmentedOption{
+		{key: "mode-normal-" + game, label: "正常游玩"},
+		{key: "mode-automation-" + game, label: "MAA"},
+	}, func(idx int, keyboard bool) {
+		a.pageKeyboard = keyboard
+		mode := "normal"
+		if idx == 1 {
+			mode = "automation"
+		}
+		a.selectLaunchMode(game, mode, modeState.Resolution)
+	})
 }
 
 func (a *App) launchModeControls(c *ui.Context) {
@@ -524,47 +508,21 @@ func (a *App) launchModeControls(c *ui.Context) {
 	busy := a.GameBusy(game)
 	isAutomation := modeState.Mode == "automation"
 
-	modeCol := ui.Column(c.Key("launch-mode-" + game)).FillWidth().Gap(0).Transition(cardSiblingTransition(c))
+	modeCol := ui.Column(c.Key("launch-mode-" + game)).FillWidth().Gap(0)
 	mounted := ui.Local(modeCol, "mounted", func() bool { return false })
 	wasMounted := *mounted
-	modeKeyboard := ui.Local(modeCol, "mode-keyboard", func() bool { return false })
 
 	modeCol.Children(func() {
-		ui.Row(c.Key("launch-mode-row-" + game)).FillWidth().Gap(8).AlignItems(ui.Center).
-			Transition(cardSiblingTransition(c)).Children(func() {
-			ui.Text(c, "启动模式").FontSize(fontSmall).TextColor(t.TextMuted)
-			ui.Spacer(c).PassThrough()
-			selectedMode := 0
-			if isAutomation {
-				selectedMode = 1
-			}
-			segmentedControl(c, "seg-mode-"+game, selectedMode, 28, 10, busy, []segmentedOption{
-				{
-					key:     "mode-normal-" + game,
-					label:   "正常游玩",
-					tooltip: "保留原生分辨率与用户配置，不注入自动化 IPC 钩子",
-				},
-				{
-					key:     "mode-automation-" + game,
-					label:   "MAA",
-					tooltip: "自动使用支持 0013 IPC 的 FineWine，以 16:9 窗口模式启动并在退出后恢复原分辨率",
-				},
-			}, func(idx int, keyboard bool) {
-				*modeKeyboard = keyboard
-				a.pageKeyboard = keyboard
-				mode := "normal"
-				if idx == 1 {
-					mode = "automation"
-				}
-				a.selectLaunchMode(game, mode, modeState.Resolution)
-			})
+		// Unified left-aligned launch configuration across all games:
+		// Row 1 = Launch Mode (正常游玩 / MAA)
+		// Row 2 = Window Resolution (tightly grouped 8px below Mode only when MAA is active)
+		ui.Row(c.Key("launch-mode-row-" + game)).FillWidth().AlignItems(ui.Center).Children(func() {
+			a.launchModePill(c, game)
 		})
 
-		kb := *modeKeyboard
-		cardRevealRow(c, modeCol, wasMounted, "scripting-res-row-"+game, isAutomation, 8, 0, kb, func() {
-			ui.Row(c.Key("scripting-res-inner-" + game)).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "16:9 窗口").FontSize(fontSmall).TextColor(t.TextMuted)
-				ui.Spacer(c).PassThrough()
+		kb := a.pageKeyboard
+		cardRevealRow(c, modeCol, wasMounted, "scripting-res-row-"+game, isAutomation, space2, 0, kb, func() {
+			ui.Row(c.Key("scripting-res-inner-" + game)).FillWidth().AlignItems(ui.Center).Children(func() {
 				selectedRes := 0
 				resOptions := make([]segmentedOption, len(scriptingResolutions))
 				for i, preset := range scriptingResolutions {
@@ -576,7 +534,7 @@ func (a *App) launchModeControls(c *ui.Context) {
 						label: strings.Replace(preset, "x", "×", 1),
 					}
 				}
-				segmentedControl(c, "seg-res-"+game, selectedRes, 24, 8, busy, resOptions, func(idx int, _ bool) {
+				segmentedControl(c, "seg-res-"+game, selectedRes, space8, space3, busy, resOptions, func(idx int, _ bool) {
 					if idx >= 0 && idx < len(scriptingResolutions) {
 						a.selectLaunchMode(game, "automation", scriptingResolutions[idx])
 					}
@@ -585,13 +543,13 @@ func (a *App) launchModeControls(c *ui.Context) {
 		})
 
 		showMissingIPC := isAutomation && !a.automationRuntime.Available && a.automationRuntime.Error != ""
-		cardRevealRow(c, modeCol, wasMounted, "missing-ipc-"+game, showMissingIPC, 8, 0, kb, func() {
-			warn := ui.Text(c, "缺少自动化运行环境（需支持 IPC 的 FineWine）").FontSize(fontSmall).TextColor(t.Danger)
+		cardRevealRow(c, modeCol, wasMounted, "missing-ipc-"+game, showMissingIPC, space3, 0, kb, func() {
+			warn := ui.Text(c, "缺少自动化运行环境").FontSize(fontBody).FontWeight(weightRegular).TextColor(t.Danger)
 			tooltip(c, warn, a.automationRuntime.Error)
 		})
 
-		cardRevealRow(c, modeCol, wasMounted, "mode-error-"+game, modeState.Error != "", 8, 0, false, func() {
-			errText := ui.Text(c, "启动模式保存失败").FontSize(fontSmall).TextColor(t.Danger)
+		cardRevealRow(c, modeCol, wasMounted, "mode-error-"+game, modeState.Error != "", space3, 0, false, func() {
+			errText := ui.Text(c, "启动模式保存失败").FontSize(fontBody).FontWeight(weightRegular).TextColor(t.Danger)
 			tooltip(c, errText, modeState.Error)
 		})
 	})
@@ -613,38 +571,43 @@ func (a *App) selectLaunchMode(game, mode, resolution string) {
 
 func (a *App) automationSettings(c *ui.Context) {
 	t := c.Theme()
-	ui.Column(c.Key("automation-settings")).FillWidth().MaxWidth(640).Gap(10).Children(func() {
-		ui.Text(c, "自动化与脚本模式").FontSize(fontBody).Bold()
-		runtimeLabel := "正在检测自动化 IPC 运行环境…"
-		runtimeColor := t.TextMuted
-		if a.automationRuntime.Available {
-			runtimeLabel = "IPC 运行环境已就绪：" + a.automationRuntime.ID
-		} else if a.automationRuntime.Error != "" {
-			runtimeLabel = "未检测到支持 0013 IPC 的 FineWine 运行环境"
-			runtimeColor = t.Danger
-		}
-		rtText := ui.Text(c, runtimeLabel).FontSize(fontSmall).TextColor(runtimeColor)
-		tooltip(c, rtText, a.automationRuntime.Error)
-
+	runtimeLabel := "正在检测运行环境"
+	runtimeColor := t.TextMuted
+	dotColor := t.TextMuted
+	if a.automationRuntime.Available {
+		runtimeLabel = a.automationRuntime.ID
+		runtimeColor = t.Text
+		dotColor = t.Success
+	} else if a.automationRuntime.Error != "" {
+		runtimeLabel = "未检测到支持 IPC 的运行环境"
+		runtimeColor = t.Danger
+		dotColor = t.Danger
+	}
+	a.settingsRow(c, "automation-settings", "自动化与脚本模式", func() {
+		ui.Row(c).Gap(space2).AlignItems(ui.Center).Children(func() {
+			statusDot(c, dotColor)
+			rtText := ui.Text(c, runtimeLabel).FontSize(fontBodyLg).FontWeight(weightRegular).TextColor(runtimeColor)
+			tooltip(c, rtText, a.automationRuntime.Error)
+		})
 		if a.automationRuntime.Dir != "" {
-			dirText := ui.Text(c, "Socket 目录："+a.automationRuntime.Dir).SingleLine().FontSize(fontSmall).TextColor(t.TextMuted)
-			tooltip(c, dirText, "MAA 模式下注入 FINEWINE_AUTOMATION_DIR（0700、路径 < 104 字节），正常游玩不启用")
+			dirText := ui.Text(c, a.automationRuntime.Dir).SingleLine().FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
+			tooltip(c, dirText, a.automationRuntime.Dir)
 		}
-	})
+	}, nil, nil)
 }
 
-func (a *App) launchButtons(c *ui.Context) {
+func (a *App) launchButtons(c *ui.Context, secondaryOpacity float32) {
 	game := a.selectedGame()
 	s := a.launches[game]
 	modeState := a.LaunchMode(game)
 	updating := a.gameUpdates[game].Stage == "available" && !a.GameBusy(game)
 	if updating {
-		button := ui.ButtonBase(c.Key("update-game")).Height(40).Padding(0, 16).
+		button := ui.ButtonBase(c.Key("update-game")).Height(actionButtonHeight).Padding(0, space6).
 			Label("更新游戏").Disabled(a.onDownload == nil || a.directoryBusy).
 			Transition(actionButtonEnterExitTransition(c)).
 			OnClick(func() { a.onDownload(game) })
 		a.buttonFeedback(button, c.Theme(), false, true)
-		button.Children(func() { ui.Text(c, "更新游戏").FontSize(fontBody) })
+		button.Children(func() { ui.Text(c, "更新游戏").FontSize(fontBodyLg).FontWeight(weightMedium).SingleLine() })
 	}
 	label, disabled := "启动游戏", a.onLaunch == nil
 	if modeState.Mode == "automation" {
@@ -667,24 +630,39 @@ func (a *App) launchButtons(c *ui.Context) {
 	} else if !a.RuntimeReady() && s.Stage != "running" && s.Stage != "stopping" && s.Stage != "preparing" {
 		label, disabled = "等待运行环境", true
 	}
-	button := ui.ButtonBase(c.Key("launch-action")).Height(40).Padding(0, 16).
+	isPrimary := !updating
+	button := ui.ButtonBase(c.Key("launch-action")).Height(actionButtonHeight).Padding(0, space6).
 		Label(label).Disabled(disabled).Transition(actionButtonReflowTransition(c)).
 		OnClick(func() { a.onLaunch(game) })
-	a.buttonFeedback(button, c.Theme(), false, !updating)
-	button.Children(func() { ui.Text(c, label).FontSize(fontBody) })
+	if isPrimary {
+		button.MinWidth(128)
+	}
+	if !isPrimary {
+		button.Opacity(secondaryOpacity)
+	}
+	a.buttonFeedback(button, c.Theme(), false, isPrimary)
+	btnFont := float32(fontBodyLg)
+	if !isPrimary {
+		btnFont = fontBody
+	}
+	button.Children(func() { ui.Text(c, label).FontSize(btnFont).FontWeight(weightMedium).SingleLine() })
 
-	open := ui.ButtonBase(c.Key("open-game-directory")).Height(40).Padding(0, 12).
-		Label("打开目录").Disabled(a.onOpenDownload == nil).Transition(actionButtonReflowTransition(c)).
+	open := ui.ButtonBase(c.Key("open-game-directory")).Height(actionButtonHeight).Padding(0, space4).
+		Gap(space2).Label("打开目录").Opacity(secondaryOpacity).
+		Disabled(a.onOpenDownload == nil).Transition(actionButtonReflowTransition(c)).
 		OnClick(func() { a.onOpenDownload(game) })
-	a.buttonFeedback(open, c.Theme(), false, false)
-	open.Children(func() { ui.Text(c, "打开目录").FontSize(fontBody) })
+	a.buttonFeedbackStyle(open, c.Theme(), buttonStyle{transparent: true, radius: radiusMedium})
+	open.Children(func() {
+		reicon(c, folderIcon)
+		ui.Text(c, "打开目录").FontSize(fontBody).FontWeight(weightMedium).SingleLine()
+	})
 	if a.page == endfield && a.videoAvailable {
 		ui.Spacer(c).PassThrough()
-		a.playback(c)
+		a.playback(c, secondaryOpacity)
 	}
 }
 
-func (a *App) launchPreviousVersion(c *ui.Context) {
+func (a *App) launchPreviousVersion(c *ui.Context, secondaryOpacity float32) {
 	game := a.selectedGame()
 	if !a.downloads[game].Updating || !a.GameLaunchable(game) {
 		return
@@ -693,10 +671,11 @@ func (a *App) launchPreviousVersion(c *ui.Context) {
 	if a.GameBusy(game) {
 		label = "游戏运行中"
 	}
-	button := ui.ButtonBase(c.Key("launch-previous")).Height(40).Padding(0, 12).
-		Label(label).Disabled(a.onLaunch == nil || !a.RuntimeReady() || a.GameBusy(game)).
+	button := ui.ButtonBase(c.Key("launch-previous")).Height(actionButtonHeight).Padding(0, space4).
+		Label(label).Opacity(secondaryOpacity).
+		Disabled(a.onLaunch == nil || !a.RuntimeReady() || a.GameBusy(game)).
 		Transition(actionButtonEnterExitTransition(c)).
 		OnClick(func() { a.onLaunch(game) })
 	a.buttonFeedback(button, c.Theme(), false, false)
-	button.Children(func() { ui.Text(c, label).FontSize(fontBody) })
+	button.Children(func() { ui.Text(c, label).FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
 }

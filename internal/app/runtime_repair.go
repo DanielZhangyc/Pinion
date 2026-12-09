@@ -29,28 +29,36 @@ func (a *App) runtimeRepairBlocked() string {
 	return ""
 }
 
-func (a *App) runtimeRepairAction(c *ui.Context) {
+func (a *App) runtimeRepairButton(c *ui.Context) {
 	t := c.Theme()
-	ui.Column(c.Key("runtime-repair")).FillWidth().Gap(8).Children(func() {
-		ui.Text(c, "用于修复点启动后立即失败的问题。游戏文件和存档会保留。").FillWidth().FontSize(fontSmall).TextColor(t.TextMuted)
-		label := "修复启动环境"
-		if a.runtimeRepair.Stage == "repairing" {
-			label = "正在修复启动环境"
-		}
-		button := ui.ButtonBase(c.Key("runtime-repair-action")).Height(40).Padding(0, 16).Label(label).
-			Disabled(a.onRuntimeRepair == nil || !a.RuntimeRepairAvailable()).OnClick(func() { a.onRuntimeRepair() })
-		a.buttonFeedback(button, t, false, false)
-		button.Children(func() { ui.Text(c, label).FontSize(fontBody) })
-		message := a.runtimeRepair.Message
-		if reason := a.runtimeRepairBlocked(); reason != "" && a.runtimeRepair.Stage != "repairing" {
-			message = reason
-		}
-		if message != "" {
-			color := t.TextMuted
-			if a.runtimeRepair.Stage == "failed" {
-				color = t.Danger
-			}
-			ui.Text(c, message).FillWidth().FontSize(fontSmall).TextColor(color)
-		}
+	label := "修复启动环境"
+	if a.runtimeRepair.Stage == "repairing" {
+		label = "正在修复启动环境"
+	}
+	button := ui.ButtonBase(c.Key("runtime-repair-action")).
+		Height(settingsButtonHeight).Padding(0, space4).Gap(space2).
+		Label(label).
+		Disabled(a.onRuntimeRepair == nil || !a.RuntimeRepairAvailable()).
+		OnClick(func() { a.onRuntimeRepair() })
+	a.buttonFeedbackStyle(button, t, buttonStyle{radius: radiusSmall})
+	button.Children(func() {
+		reicon(c, refreshIcon)
+		ui.Text(c, label).FontSize(fontBody).FontWeight(weightMedium).SingleLine()
 	})
+}
+
+func (a *App) runtimeRepairMessage(c *ui.Context) {
+	t := c.Theme()
+	message := a.runtimeRepair.Message
+	if reason := a.runtimeRepairBlocked(); reason != "" && a.runtimeRepair.Stage != "repairing" {
+		message = reason
+	}
+	if message == "" {
+		return
+	}
+	color := t.TextMuted
+	if a.runtimeRepair.Stage == "failed" {
+		color = t.Danger
+	}
+	ui.Text(c, message).FillWidth().FontSize(fontBody).FontWeight(weightRegular).TextColor(color)
 }

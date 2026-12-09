@@ -51,9 +51,13 @@ func (a *App) runtimeDetails(c *ui.Context, expanded bool) {
 	case "rosetta":
 		status = "需要安装 Rosetta"
 	}
-	color := c.Theme().TextMuted
+	t := c.Theme()
+	color := t.TextMuted
+	if s.Stage == "ready" && expanded {
+		color = t.Text
+	}
 	if s.Stage == "failed" || s.Stage == "rosetta" {
-		color = c.Theme().Danger
+		color = t.Danger
 	}
 	if !expanded {
 		block := ui.Column(c.Key("runtime-card-details")).FillWidth().Gap(0).
@@ -61,41 +65,55 @@ func (a *App) runtimeDetails(c *ui.Context, expanded bool) {
 		mounted := ui.Local(block, "mounted", func() bool { return false })
 		wasMounted := *mounted
 		block.Children(func() {
-			label := ui.Text(c, status).FontSize(fontSmall).TextColor(color)
+			label := ui.Text(c, status).FontSize(fontBody).FontWeight(weightRegular).TextColor(color)
 			if s.Error != "" {
 				tooltip(c, label, s.Error)
 			}
 			hasProgress := s.busy() && s.TotalBytes > 0
-			cardRevealRow(c, block, wasMounted, "runtime-card-progress", hasProgress, 8, 0, false, func() {
-				ui.Column(c).FillWidth().Gap(6).Children(func() {
+			cardRevealRow(c, block, wasMounted, "runtime-card-progress", hasProgress, space2, 0, false, func() {
+				ui.Column(c).FillWidth().Gap(space2).Children(func() {
 					ratio := max(0, min(1, float64(s.DoneBytes)/float64(s.TotalBytes)))
 					ui.Progress(c.Key("runtime-progress"), ratio).FillWidth().Label(status)
-					ui.Text(c, fmt.Sprintf("%.1f%% · %s / %s", ratio*100, formatBytes(s.DoneBytes), formatBytes(s.TotalBytes))).FontSize(fontSmall).TextColor(c.Theme().TextMuted)
+					ui.Text(c, fmt.Sprintf("%.1f%% · %s / %s", ratio*100, formatBytes(s.DoneBytes), formatBytes(s.TotalBytes))).
+						FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
 				})
 			})
 			showLink := s.Stage == "failed" || s.Stage == "paused" || s.Stage == "rosetta"
-			cardRevealRow(c, block, wasMounted, "runtime-card-link", showLink, 8, 0, false, func() {
-				button := ui.ButtonBase(c.Key("runtime-settings-link")).Height(32).Padding(0, 8).
+			cardRevealRow(c, block, wasMounted, "runtime-card-link", showLink, space3, 0, false, func() {
+				button := ui.ButtonBase(c.Key("runtime-settings-link")).Height(space8).Padding(0, space3).
 					Label("设置运行环境").Transition(actionButtonEnterExitTransition(c)).
 					OnClick(func() { a.navigate(settings) })
-				a.buttonFeedback(button, c.Theme(), false, false)
-				button.Children(func() { ui.Text(c, "设置运行环境").FontSize(fontSmall) })
+				a.buttonFeedbackStyle(button, t, buttonStyle{radius: radiusSmall})
+				button.Children(func() { ui.Text(c, "设置运行环境").FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
 			})
 		})
 		*mounted = true
 		return
 	}
-	ui.Text(c, status).FontSize(fontSmall).TextColor(color)
-	if s.Error != "" {
-		ui.Text(c, s.Error).FontSize(fontSmall).FillWidth().TextColor(c.Theme().TextMuted)
+	dotColor := t.TextMuted
+	switch {
+	case s.Stage == "ready":
+		dotColor = t.Success
+	case s.Stage == "failed" || s.Stage == "rosetta":
+		dotColor = t.Danger
+	case s.busy():
+		dotColor = t.Accent
 	}
-	if s.Stage == "ready" {
-		ui.Text(c, s.ID).FontSize(fontSmall).TextColor(c.Theme().TextMuted)
+	ui.Row(c).Gap(space2).AlignItems(ui.Center).Children(func() {
+		statusDot(c, dotColor)
+		ui.Text(c, status).FontSize(fontBodyLg).FontWeight(weightRegular).TextColor(color)
+	})
+	if s.Error != "" {
+		ui.Text(c, s.Error).FontSize(fontBody).FontWeight(weightRegular).FillWidth().TextColor(t.Danger)
+	}
+	if s.Stage == "ready" && s.ID != "" {
+		ui.Text(c, s.ID).FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
 	}
 	if s.busy() && s.TotalBytes > 0 {
 		ratio := max(0, min(1, float64(s.DoneBytes)/float64(s.TotalBytes)))
 		ui.Progress(c.Key("runtime-progress"), ratio).FillWidth().Label(status)
-		ui.Text(c, fmt.Sprintf("%.1f%% · %s / %s", ratio*100, formatBytes(s.DoneBytes), formatBytes(s.TotalBytes))).FontSize(fontSmall).TextColor(c.Theme().TextMuted)
+		ui.Text(c, fmt.Sprintf("%.1f%% · %s / %s", ratio*100, formatBytes(s.DoneBytes), formatBytes(s.TotalBytes))).
+			FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
 	}
 }
 
@@ -104,11 +122,12 @@ func (a *App) runtimeActions(c *ui.Context) {
 	if s.Stage == "ready" {
 		return
 	}
-	ui.Row(c).Gap(8).Children(func() {
+	ui.Row(c).Gap(space2).Children(func() {
 		if s.Stage == "rosetta" {
-			button := ui.ButtonBase(c.Key("install-rosetta")).Height(40).Padding(0, 16).Label("安装 Rosetta").Disabled(a.onInstallRosetta == nil).OnClick(func() { a.onInstallRosetta() })
-			a.buttonFeedback(button, c.Theme(), false, true)
-			button.Children(func() { ui.Text(c, "安装 Rosetta").FontSize(fontBody) })
+			button := ui.ButtonBase(c.Key("install-rosetta")).Height(settingsButtonHeight).Padding(0, space4).
+				Label("安装 Rosetta").Disabled(a.onInstallRosetta == nil).OnClick(func() { a.onInstallRosetta() })
+			a.buttonFeedbackStyle(button, c.Theme(), buttonStyle{primary: true, radius: radiusSmall})
+			button.Children(func() { ui.Text(c, "安装 Rosetta").FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
 		}
 		label := "重新准备"
 		if s.busy() {
@@ -120,8 +139,12 @@ func (a *App) runtimeActions(c *ui.Context) {
 		if s.Stage == "rosetta" {
 			label = "重新检查"
 		}
-		button := ui.ButtonBase(c.Key("runtime-action")).Height(40).Padding(0, 16).Label(label).Disabled(a.onRuntimeAction == nil || s.Stage == "pausing").OnClick(func() { a.onRuntimeAction() })
-		a.buttonFeedback(button, c.Theme(), false, s.Stage != "rosetta")
-		button.Children(func() { ui.Text(c, label).FontSize(fontBody) })
+		button := ui.ButtonBase(c.Key("runtime-action")).Height(settingsButtonHeight).Padding(0, space4).
+			Label(label).Disabled(a.onRuntimeAction == nil || s.Stage == "pausing").OnClick(func() { a.onRuntimeAction() })
+		a.buttonFeedbackStyle(button, c.Theme(), buttonStyle{
+			primary: s.Stage != "rosetta",
+			radius:  radiusSmall,
+		})
+		button.Children(func() { ui.Text(c, label).FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
 	})
 }

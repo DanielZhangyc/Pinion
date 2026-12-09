@@ -28,7 +28,7 @@ func (a *App) SetDownloadDirectory(path string, busy bool, err error) {
 	}
 }
 
-// Arknights channels share one page; the segmented control's index selects one.
+// Arknights channels share one page; the borderless pill control selects one.
 var arknightsChannels = []string{"arknights", "arknights-bilibili"}
 
 func (a *App) OnSelectChannel(fn func(string)) { a.onSelectChannel = fn }
@@ -64,17 +64,19 @@ func (a *App) selectedGame() string {
 	}
 }
 
-func (a *App) channelSelector(c *ui.Context) {
-	ui.Segmented(c.Key("arknights-channel"), &a.arknightsChannel, "官服", "B 服").Label("游戏渠道").AlignSelf(ui.Start).
-		OnChange(func() {
-			if a.onSelectChannel != nil {
-				a.onSelectChannel(a.selectedGame())
-			}
-		})
-	if a.channelSaveError != "" {
-		message := ui.Text(c, "渠道选择未保存，重启后可能恢复原选择").FontSize(fontSmall).TextColor(c.Theme().Danger)
-		tooltip(c, message, a.channelSaveError)
-	}
+func (a *App) channelPill(c *ui.Context) {
+	segmentedControl(c, "arknights-channel", a.arknightsChannel, swatchSize, space3, false, []segmentedOption{
+		{key: "channel-official", label: "官服"},
+		{key: "channel-bilibili", label: "B 服"},
+	}, func(idx int, _ bool) {
+		if idx < 0 || idx >= len(arknightsChannels) || idx == a.arknightsChannel {
+			return
+		}
+		a.arknightsChannel = idx
+		if a.onSelectChannel != nil {
+			a.onSelectChannel(a.selectedGame())
+		}
+	})
 }
 
 func (a *App) downloadDetails(c *ui.Context) {
@@ -136,41 +138,41 @@ func (a *App) downloadDetails(c *ui.Context) {
 				if s.Updating {
 					label = "更新失败，当前版本已保留"
 				}
-				failure := ui.Text(c, label).FontSize(fontBody).TextColor(t.Danger)
+				failure := ui.Text(c, label).FontSize(fontBody).FontWeight(weightMedium).TextColor(t.Danger)
 				tooltip(c, failure, s.Error)
 			} else if hasStatus {
-				ui.Text(c, status).FontSize(fontBody)
+				ui.Text(c, status).FontSize(fontBody).FontWeight(weightMedium).TextColor(t.Text)
 			}
 		})
 		topGap := float32(0)
 		if hasError || hasStatus {
-			topGap = 12
+			topGap = space3
 		}
 		cardRevealRow(c, details, wasMounted, "download-ready-"+game, hasReady, topGap, 0, false, func() {
-			ui.Column(c).FillWidth().Gap(8).Children(func() {
+			ui.Column(c).FillWidth().Gap(space2).Children(func() {
 				if s.Updating {
 					mode := "完整更新"
 					if s.Differential {
 						mode = "差分更新"
 					}
-					ui.Text(c, mode).FontSize(fontSmall).TextColor(t.TextMuted)
+					ui.Text(c, mode).FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
 				}
-				ui.Row(c).FillWidth().Gap(16).Children(func() {
-					ui.Text(c, "下载 "+formatBytes(s.TotalBytes)).FontSize(fontSmall).TextColor(t.TextMuted)
-					ui.Text(c, "所需空间 "+formatBytes(s.RequiredBytes)).FontSize(fontSmall).TextColor(t.TextMuted)
+				ui.Row(c).FillWidth().Gap(space4).Children(func() {
+					ui.Text(c, "下载 "+formatBytes(s.TotalBytes)).FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
+					ui.Text(c, "所需空间 "+formatBytes(s.RequiredBytes)).FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
 				})
 			})
 		})
 		cardRevealRow(c, details, wasMounted, "download-progress-block-"+game, hasProgress, topGap, 0, false, func() {
-			ui.Column(c).FillWidth().Gap(8).Children(func() {
+			ui.Column(c).FillWidth().Gap(space2).Children(func() {
 				ratio := max(0, min(1, float64(s.DoneBytes)/float64(s.TotalBytes)))
 				ui.Progress(c.Key("download-progress"), ratio).FillWidth().Label(status)
-				ui.Row(c).FillWidth().Gap(16).Children(func() {
-					ui.Text(c, fmt.Sprintf("%.1f%%", ratio*100)).FontSize(fontSmall).TextColor(t.TextMuted)
-					ui.Text(c, "剩余 "+formatBytes(max(0, s.TotalBytes-s.DoneBytes))).FontSize(fontSmall).TextColor(t.TextMuted)
+				ui.Row(c).FillWidth().Gap(space4).Children(func() {
+					ui.Text(c, fmt.Sprintf("%.1f%%", ratio*100)).FontSize(fontBody).FontWeight(weightMedium).TextColor(accentInkColor(t.Accent, t.Dark))
+					ui.Text(c, "剩余 "+formatBytes(max(0, s.TotalBytes-s.DoneBytes))).FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
 					ui.Spacer(c).PassThrough()
 					if s.Stage == "downloading" && s.BytesPerSecond > 0 {
-						ui.Text(c, formatBytes(int64(s.BytesPerSecond))+"/s").FontSize(fontSmall).TextColor(t.TextMuted)
+						ui.Text(c, formatBytes(int64(s.BytesPerSecond))+"/s").FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
 					}
 				})
 			})
@@ -212,7 +214,7 @@ func (a *App) downloadButton(c *ui.Context) {
 	if s.Updating && a.GameBusy(game) {
 		label, disabled = "游戏运行中", true
 	}
-	button := ui.ButtonBase(c.Key("download-action")).Height(40).Padding(0, 16).
+	button := ui.ButtonBase(c.Key("download-action")).Height(actionButtonHeight).Padding(0, space6).
 		Label(label).Disabled(disabled).Transition(actionButtonReflowTransition(c)).OnClick(func() {
 		if a.downloadDirectory == "" {
 			a.navigate(settings)
@@ -223,21 +225,22 @@ func (a *App) downloadButton(c *ui.Context) {
 		}
 	})
 	a.buttonFeedback(button, c.Theme(), false, true)
-	button.Children(func() { ui.Text(c, label).FontSize(fontBody) })
+	button.Children(func() { ui.Text(c, label).FontSize(fontBodyLg).FontWeight(weightMedium).SingleLine() })
 }
 
-func (a *App) fullUpdateButton(c *ui.Context) {
+func (a *App) fullUpdateButton(c *ui.Context, secondaryOpacity float32) {
 	game := a.selectedGame()
 	s := a.downloads[game]
 	if !s.Updating || !s.Differential || (s.Stage != "ready" && s.Stage != "failed") {
 		return
 	}
-	button := ui.ButtonBase(c.Key("full-game-update")).Height(40).Padding(0, 12).
-		Label("改用完整更新").Disabled(a.onFullUpdate == nil || a.directoryBusy || a.GameBusy(game)).
+	button := ui.ButtonBase(c.Key("full-game-update")).Height(actionButtonHeight).Padding(0, space4).
+		Label("改用完整更新").Opacity(secondaryOpacity).
+		Disabled(a.onFullUpdate == nil || a.directoryBusy || a.GameBusy(game)).
 		Transition(actionButtonEnterExitTransition(c)).
 		OnClick(func() { a.onFullUpdate(game) })
 	a.buttonFeedback(button, c.Theme(), false, false)
-	button.Children(func() { ui.Text(c, "改用完整更新").FontSize(fontBody) })
+	button.Children(func() { ui.Text(c, "改用完整更新").FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
 }
 
 func formatBytes(n int64) string {

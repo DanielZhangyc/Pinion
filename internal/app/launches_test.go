@@ -197,6 +197,7 @@ func TestPerGameLaunchModeToggleAndIsolation(t *testing.T) {
 	if err := view.Click("MAA"); err != nil {
 		t.Fatal(err)
 	}
+	view.Advance(300 * time.Millisecond)
 	if a.LaunchMode("endfield").Mode != "automation" {
 		t.Fatal("Endfield did not switch to automation mode")
 	}
@@ -218,7 +219,7 @@ func TestPerGameLaunchModeToggleAndIsolation(t *testing.T) {
 
 	// Verify launch card stays bottom-right aligned even with scripting mode expanded.
 	card, ok := view.Find("游戏启动卡片")
-	if !ok || card.X+card.W != 1080-36 || card.Y+card.H != 700-36 || card.W > 460 {
+	if !ok || card.X+card.W != 1080-pagePadding || card.Y+card.H != 700-pagePadding || card.W > launchCardMaxWidth {
 		t.Fatalf("automation launch card geometry drifted: %+v", card)
 	}
 
@@ -233,11 +234,11 @@ func TestPerGameLaunchModeToggleAndIsolation(t *testing.T) {
 		t.Fatal("Arknights Normal Play launch button missing")
 	}
 
-	// Settings page reflects automation runtime and socket dir without the redundant mode summary row.
+	// Settings page reflects automation runtime and socket dir without verbose label prefixes.
 	if err := view.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if !view.HasText("自动化与脚本模式") || !view.HasText("IPC 运行环境已就绪：finewine-26.3-1.2.5-r5") || !view.HasText("Socket 目录：/tmp/fw-501") {
+	if !view.HasText("自动化与脚本模式") || !view.HasText("finewine-26.3-1.2.5-r5") || !view.HasText("/tmp/fw-501") {
 		t.Fatal("settings page missing automation mode details")
 	}
 	if view.HasText("明日方舟：正常游玩") {
@@ -264,7 +265,7 @@ func TestMissingIPCRuntimeGatesScriptingOnlyNotNormalPlay(t *testing.T) {
 	if err := view.Click("MAA"); err != nil {
 		t.Fatal(err)
 	}
-	if !view.HasText("缺少自动化运行环境（需支持 IPC 的 FineWine）") {
+	if !view.HasText("缺少自动化运行环境") {
 		t.Fatal("missing IPC warning hidden")
 	}
 	if err := view.Click("缺少 IPC 运行环境"); err != nil {
@@ -382,47 +383,25 @@ func rectPixels(view *ui.Tester, r ui.Rect) []byte {
 	return out
 }
 
-func TestSegmentedCapsuleGeometryStretchAndSqueeze(t *testing.T) {
-	// Moving right: leading (right) edge moves before trailing (left) edge,
-	// stretching horizontally and squeezing height by ~15% at mid-travel.
+func TestSegmentedCapsuleGeometrySmoothGlide(t *testing.T) {
+	// Moving right: smooth horizontal glide with fixed height (scaleY == 1, no jelly squish).
 	l0, r0, s0 := segmentedCapsuleStep(2, 62, 1, 66, 126, 0)
 	if l0 != 2 || r0 != 62 || s0 != 1 {
 		t.Fatalf("start geometry = (%v, %v, %v), want (2, 62, 1)", l0, r0, s0)
 	}
 	lm, rm, sm := segmentedCapsuleStep(2, 62, 1, 66, 126, 0.5)
-	if rm-lm <= 60 {
-		t.Fatalf("capsule did not stretch horizontally at mid-travel: span=[%v, %v] w=%v", lm, rm, rm-lm)
-	}
-	if math.Abs(float64(sm-0.85)) > 0.02 {
-		t.Fatalf("mid-travel height squeeze scaleY = %v, want ~0.85", sm)
-	}
-	// Early travel: leading edge already moved while trailing edge is still lagging behind.
-	le, re, _ := segmentedCapsuleStep(2, 62, 1, 66, 126, 0.14)
-	if le != 2 || re <= 62 {
-		t.Fatalf("leading edge did not move before trailing edge: [%v, %v]", le, re)
+	if !(l0 < lm && lm < 66) || !(r0 < rm && rm < 126) || sm != 1 {
+		t.Fatalf("mid-travel geometry = (%v, %v, %v), want monotonic horizontal glide with scaleY=1", lm, rm, sm)
 	}
 	l1, r1, s1 := segmentedCapsuleStep(2, 62, 1, 66, 126, 1)
 	if l1 != 66 || r1 != 126 || s1 != 1 {
 		t.Fatalf("settled geometry = (%v, %v, %v), want (66, 126, 1)", l1, r1, s1)
 	}
 
-	// Moving left: left edge leads, right edge trails.
-	ll, rl, sl := segmentedCapsuleStep(66, 126, 1, 2, 62, 0.14)
-	if rl != 126 || ll >= 66 {
-		t.Fatalf("leftward leading edge did not move first: [%v, %v]", ll, rl)
-	}
-	if sl >= 1 {
-		t.Fatalf("leftward travel did not begin height squeeze: scaleY=%v", sl)
-	}
-
-	// Mid-travel reversal preserves current squeeze continuously without jumping to 1.0.
-	_, _, sRev0 := segmentedCapsuleStep(30, 100, 0.86, 2, 62, 0)
-	if math.Abs(float64(sRev0-0.86)) > 1e-4 {
-		t.Fatalf("reversed start scaleY = %v, want continuous 0.86", sRev0)
-	}
-	_, _, sRev1 := segmentedCapsuleStep(30, 100, 0.86, 2, 62, 1)
-	if sRev1 != 1 {
-		t.Fatalf("reversed settled scaleY = %v, want 1", sRev1)
+	// Moving left interpolates cleanly with fixed height.
+	ll, rl, sl := segmentedCapsuleStep(66, 126, 1, 2, 62, 0.35)
+	if !(2 < ll && ll < 66) || !(62 < rl && rl < 126) || sl != 1 {
+		t.Fatalf("leftward geometry = (%v, %v, %v), want smooth glide with scaleY=1", ll, rl, sl)
 	}
 }
 
@@ -516,17 +495,25 @@ func TestLaunchModeRapidToggleReversalAndInteriorReflow(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: launch card missing", stage)
 		}
-		if math.Abs(float64(card.X+card.W-(1080-36))) > 0.5 || math.Abs(float64(card.Y+card.H-(700-36))) > 0.5 || card.W > 460 {
+		if math.Abs(float64(card.X+card.W-(1080-pagePadding))) > 0.5 || math.Abs(float64(card.Y+card.H-(700-pagePadding))) > 0.5 || card.W > launchCardMaxWidth {
 			t.Fatalf("%s: launch card drifted from bottom-right: %+v", stage, card)
 		}
 	}
 
 	// Rapidly interrupt expand -> collapse -> expand mid-animation.
+	launchBefore, ok := view.Find("启动游戏")
+	if !ok {
+		t.Fatal("primary launch button missing")
+	}
 	if err := view.Click("MAA"); err != nil {
 		t.Fatal(err)
 	}
 	view.Advance(70 * time.Millisecond)
 	checkCardPinned("mid-expand")
+	launchMid, ok := view.Find("MAA 启动")
+	if !ok || launchMid.W < 128 || launchMid.W != launchBefore.W {
+		t.Fatalf("primary launch button width changed or narrowed mid-transition (risking truncation): before=%+v mid=%+v", launchBefore, launchMid)
+	}
 
 	if err := view.Click("正常游玩"); err != nil {
 		t.Fatal(err)
@@ -725,8 +712,8 @@ func TestSegmentedCapsuleGhostRetentionAndKeyboardCardSync(t *testing.T) {
 	// 1280x720 vs selected 1920x1080 on the very first exiting ghost frame: the ghost must
 	// still paint the cached selected capsule fill inside 1920x1080.
 	img := view.Image()
-	unselectedPx := img.RGBAAt(int(r720.X+3), int(r720.Y+3))
-	selectedPx := img.RGBAAt(int(r1080.X+3), int(r1080.Y+3))
+	unselectedPx := img.RGBAAt(int(r720.X+6), int(r720.Y+6))
+	selectedPx := img.RGBAAt(int(r1080.X+6), int(r1080.Y+6))
 	if unselectedPx == selectedPx {
 		t.Fatalf("exiting ghost dropped segmented capsule on frame 1: unselected=%+v selected=%+v", unselectedPx, selectedPx)
 	}

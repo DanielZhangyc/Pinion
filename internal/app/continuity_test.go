@@ -22,34 +22,25 @@ func regionPixels(view *ui.Tester, x0, y0, x1, y1 int) []byte {
 	return out
 }
 
-func TestNavCapsuleGeometryStretchAndSqueeze(t *testing.T) {
-	sidebar := ui.Rect{X: 0, Y: 52, W: sidebarWidth, H: 648}
-	rest := navCapsuleRect(sidebar, 44, 44+navButtonHeight)
-	if rest.W != sidebarWidth-24 || rest.H != navButtonHeight || rest.X != 12 {
+func TestNavCapsuleGeometryFixedHeightAndWidth(t *testing.T) {
+	sidebar := ui.Rect{X: 0, Y: headerHeight, W: sidebarWidth, H: 700 - headerHeight}
+	rest := navCapsuleRect(sidebar, 44)
+	if rest.W != sidebarWidth-sidebarPadX*2 || rest.H != navButtonHeight || rest.X != sidebarPadX || rest.Y != headerHeight+44 {
 		t.Fatalf("resting capsule geometry mismatch: %+v", rest)
 	}
 
-	// Leading edge pulled ahead of trailing edge stretches height and squeezes width up to ~15%.
-	mid := navCapsuleRect(sidebar, 60, 220)
-	if mid.H <= navButtonHeight {
-		t.Fatalf("mid-travel capsule should stretch vertically: %+v", mid)
-	}
-	squeeze := 1 - mid.W/(sidebarWidth-24)
-	if squeeze <= 0.12 || squeeze > 0.151 {
-		t.Fatalf("mid-travel width squeeze = %.3f, want ~0.15 (0.12..0.151)", squeeze)
-	}
-	// Capsule remains horizontally centered while squeezed.
-	midCenter := mid.X + mid.W/2
-	if math.Abs(float64(midCenter-sidebar.W/2)) > 0.01 {
-		t.Fatalf("squeezed capsule not horizontally centered: center=%v sidebarMid=%v", midCenter, sidebar.W/2)
+	// Mid-travel positions retain exact full width and fixed height (no stretch or pinch).
+	mid := navCapsuleRect(sidebar, 72)
+	if mid.W != rest.W || mid.H != navButtonHeight || mid.X != rest.X {
+		t.Fatalf("mid-travel capsule distorted: rest=%+v mid=%+v", rest, mid)
 	}
 
-	// Collapsed width squeezes proportionally and restores cleanly on settle.
-	collapsedSidebar := ui.Rect{X: 0, Y: 52, W: collapsedSidebarWidth, H: 648}
-	collapsedRest := navCapsuleRect(collapsedSidebar, 44, 44+navButtonHeight)
-	collapsedMid := navCapsuleRect(collapsedSidebar, 60, 220)
-	if collapsedRest.W != collapsedSidebarWidth-24 || collapsedMid.W >= collapsedRest.W {
-		t.Fatalf("collapsed capsule squeeze failed: rest=%+v mid=%+v", collapsedRest, collapsedMid)
+	// Collapsed width spans the rail cleanly without squeezing.
+	collapsedSidebar := ui.Rect{X: 0, Y: headerHeight, W: collapsedSidebarWidth, H: 700 - headerHeight}
+	collapsedRest := navCapsuleRect(collapsedSidebar, 44)
+	collapsedMid := navCapsuleRect(collapsedSidebar, 72)
+	if collapsedRest.W != collapsedSidebarWidth-sidebarPadX*2 || collapsedMid.W != collapsedRest.W || collapsedMid.H != navButtonHeight {
+		t.Fatalf("collapsed capsule geometry mismatch: rest=%+v mid=%+v", collapsedRest, collapsedMid)
 	}
 }
 
@@ -63,6 +54,8 @@ func TestSidebarActiveCapsuleContinuity(t *testing.T) {
 			a := New()
 			view := ui.NewTester(a.View, 1080, 700)
 			view.SetDark(dark)
+			view.Move(1070, 10)
+			view.Advance(200 * time.Millisecond)
 
 			// Verify stationary hitboxes before, during, and after navigation.
 			arkBefore, ok1 := view.Find("明日方舟")
@@ -72,57 +65,90 @@ func TestSidebarActiveCapsuleContinuity(t *testing.T) {
 				t.Fatal("navigation buttons missing")
 			}
 
-			// Sample empty sidebar track between Endfield and Settings.
+			// 1. Adjacent game tabs (Endfield -> Arknights) glide cleanly through the 8px gap between them.
+			betweenY0 := int(arkBefore.Y + arkBefore.H + 1)
+			betweenY1 := int(endBefore.Y - 1)
+			betweenX0 := int(arkBefore.X + 8)
+			betweenX1 := int(arkBefore.X + arkBefore.W - 8)
+			idleBetween := regionPixels(view, betweenX0, betweenY0, betweenX1, betweenY1)
+
+			if err := view.Click("明日方舟"); err != nil {
+				t.Fatal(err)
+			}
+			view.Move(1070, 10)
+			view.Advance(64 * time.Millisecond)
+			view.Frame()
+			midBetween := regionPixels(view, betweenX0, betweenY0, betweenX1, betweenY1)
+			if bytes.Equal(idleBetween, midBetween) {
+				t.Fatal("adjacent game tab indicator did not glide smoothly between Endfield and Arknights")
+			}
+
+			// Hitboxes stay stationary mid-glide.
+			arkMid, _ := view.Find("明日方舟")
+			endMid, _ := view.Find("明日方舟：终末地")
+			setMid, _ := view.Find("设置")
+			if arkMid != arkBefore || endMid != endBefore || setMid != setBefore {
+				t.Fatalf("sidebar button hitboxes moved during glide: before=(%+v,%+v,%+v) mid=(%+v,%+v,%+v)",
+					arkBefore, endBefore, setBefore, arkMid, endMid, setMid)
+			}
+
+			// Mid-flight interruption back to Endfield settles cleanly.
+			if err := view.Click("明日方舟：终末地"); err != nil {
+				t.Fatal(err)
+			}
+			view.Move(1070, 10)
+			view.Advance(350 * time.Millisecond)
+			view.Frame()
+			if !bytes.Equal(idleBetween, regionPixels(view, betweenX0, betweenY0, betweenX1, betweenY1)) {
+				t.Fatal("gap between game tabs did not clear after spring glide settled")
+			}
+
+			// 2. Top game group <-> bottom Settings cross-fades in place without shooting across empty spacer.
 			gapY0 := int(endBefore.Y + endBefore.H + 40)
 			gapY1 := int(setBefore.Y - 40)
 			gapX0 := int(endBefore.X + endBefore.W/2 - 12)
 			gapX1 := int(endBefore.X + endBefore.W/2 + 12)
 			idleGap := regionPixels(view, gapX0, gapY0, gapX1, gapY1)
+			setIdle := regionPixels(view, int(setBefore.X+2), int(setBefore.Y+2), int(setBefore.X+10), int(setBefore.Y+10))
 
-			// Navigate Endfield -> Settings: shared capsule slides through the gap.
 			if err := view.Click("设置"); err != nil {
 				t.Fatal(err)
 			}
+			view.Move(1070, 10)
 			view.Advance(64 * time.Millisecond)
 			view.Frame()
-			midGap := regionPixels(view, gapX0, gapY0, gapX1, gapY1)
-			if bytes.Equal(idleGap, midGap) {
-				t.Fatal("shared sidebar capsule did not slide across the track mid-travel")
+			if !bytes.Equal(idleGap, regionPixels(view, gapX0, gapY0, gapX1, gapY1)) {
+				t.Fatal("sidebar indicator shot across empty spacer when switching to Settings")
+			}
+			setFadeMid := regionPixels(view, int(setBefore.X+2), int(setBefore.Y+2), int(setBefore.X+10), int(setBefore.Y+10))
+			view.Advance(220 * time.Millisecond)
+			view.Frame()
+			setSettled := regionPixels(view, int(setBefore.X+2), int(setBefore.Y+2), int(setBefore.X+10), int(setBefore.Y+10))
+			if bytes.Equal(setIdle, setSettled) || bytes.Equal(setIdle, setFadeMid) || bytes.Equal(setFadeMid, setSettled) {
+				t.Fatal("settings indicator did not smoothly cross-fade in place")
 			}
 
-			// Hitboxes stay stationary mid-travel.
-			arkMid, _ := view.Find("明日方舟")
-			endMid, _ := view.Find("明日方舟：终末地")
-			setMid, _ := view.Find("设置")
-			if arkMid != arkBefore || endMid != endBefore || setMid != setBefore {
-				t.Fatalf("sidebar button hitboxes moved during capsule travel: before=(%+v,%+v,%+v) mid=(%+v,%+v,%+v)",
-					arkBefore, endBefore, setBefore, arkMid, endMid, setMid)
-			}
-
-			// Mid-animation interruption: click Arknights before Settings capsule settles.
+			// 3. Returning Settings -> Arknights (different game) fades cleanly onto Arknights without crossing gap.
 			if err := view.Click("明日方舟"); err != nil {
 				t.Fatal(err)
 			}
-			view.Advance(48 * time.Millisecond)
+			view.Move(1070, 10)
+			view.Advance(64 * time.Millisecond)
 			view.Frame()
+			if !bytes.Equal(idleGap, regionPixels(view, gapX0, gapY0, gapX1, gapY1)) {
+				t.Fatal("sidebar indicator shot across empty spacer when returning from Settings")
+			}
 			if a.page != arknights {
-				t.Fatal("interrupted navigation did not switch to arknights")
+				t.Fatal("navigation from settings did not switch to arknights")
 			}
-			// Rapid bounce back to Endfield and settle.
-			if err := view.Click("明日方舟：终末地"); err != nil {
-				t.Fatal(err)
-			}
-			view.Advance(350 * time.Millisecond)
+			view.Advance(250 * time.Millisecond)
 			view.Frame()
-			settledGap := regionPixels(view, gapX0, gapY0, gapX1, gapY1)
-			if !bytes.Equal(idleGap, settledGap) {
-				t.Fatal("sidebar track did not restore cleanly after capsule settled")
-			}
 
-			// Window resize exemption: resizing height jumps capsule without animating.
+			// 4. Window resize exemption: resizing height snaps indicator without animating.
 			if err := view.Click("设置"); err != nil {
 				t.Fatal(err)
 			}
+			view.Move(1070, 10)
 			view.Advance(350 * time.Millisecond)
 			view.SetSize(1080, 820)
 			if view.FramePending() {
@@ -140,13 +166,35 @@ func TestSidebarCapsuleCollapsedAndReduceMotion(t *testing.T) {
 	a := New()
 	view := ui.NewTester(a.View, 1080, 700)
 
-	// Collapse sidebar and verify capsule still slides cleanly in 82pt width.
+	// Collapse sidebar and verify adjacent glide + Settings cross-fade in 88pt width.
 	if err := view.Click("收起侧边栏"); err != nil {
 		t.Fatal(err)
 	}
+	view.Move(1070, 10)
 	view.Advance(300 * time.Millisecond)
+	arkBtn, _ := view.Find("明日方舟")
 	endBtn, _ := view.Find("明日方舟：终末地")
 	setBtn, _ := view.Find("设置")
+
+	// Adjacent game glide inside collapsed rail.
+	betweenY0 := int(arkBtn.Y + arkBtn.H + 1)
+	betweenY1 := int(endBtn.Y - 1)
+	betweenX0 := int(arkBtn.X + 8)
+	betweenX1 := int(arkBtn.X + arkBtn.W - 8)
+	idleBetween := regionPixels(view, betweenX0, betweenY0, betweenX1, betweenY1)
+
+	if err := view.Click("明日方舟"); err != nil {
+		t.Fatal(err)
+	}
+	view.Move(1070, 10)
+	view.Advance(64 * time.Millisecond)
+	view.Frame()
+	if bytes.Equal(idleBetween, regionPixels(view, betweenX0, betweenY0, betweenX1, betweenY1)) {
+		t.Fatal("collapsed sidebar indicator did not glide between adjacent game tabs")
+	}
+	view.Advance(300 * time.Millisecond)
+
+	// Settings switch in collapsed rail cross-fades cleanly without crossing empty gap.
 	gapY0 := int(endBtn.Y + endBtn.H + 40)
 	gapY1 := int(setBtn.Y - 40)
 	gapX0 := int(endBtn.X + endBtn.W/2 - 8)
@@ -156,20 +204,19 @@ func TestSidebarCapsuleCollapsedAndReduceMotion(t *testing.T) {
 	if err := view.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
+	view.Move(1070, 10)
 	view.Advance(64 * time.Millisecond)
 	view.Frame()
-	if bytes.Equal(idleGap, regionPixels(view, gapX0, gapY0, gapX1, gapY1)) {
-		t.Fatal("collapsed sidebar capsule did not slide across the track")
+	if !bytes.Equal(idleGap, regionPixels(view, gapX0, gapY0, gapX1, gapY1)) {
+		t.Fatal("collapsed sidebar indicator shot across empty spacer on Settings switch")
 	}
 	view.Advance(320 * time.Millisecond)
 
-	// Under ReduceMotion: no displacement across the empty gap, only ~150ms button fade.
+	// Under ReduceMotion: zero displacement across any gap (both Settings->Game and Game->Game fade in place).
 	view.SetPreferences(ui.Preferences{ReduceMotion: true})
-	// Move pointer away from sidebar buttons so hover doesn't tint pixels.
 	view.Move(1070, 10)
 	view.Advance(200 * time.Millisecond)
 
-	arkBtn, _ := view.Find("明日方舟")
 	arkBefore := regionPixels(view, int(arkBtn.X+2), int(arkBtn.Y+2), int(arkBtn.X+10), int(arkBtn.Y+10))
 	rmGapBefore := regionPixels(view, gapX0, gapY0, gapX1, gapY1)
 
@@ -191,6 +238,26 @@ func TestSidebarCapsuleCollapsedAndReduceMotion(t *testing.T) {
 	}
 	if bytes.Equal(arkBefore, arkMid) || bytes.Equal(arkMid, arkSettled) {
 		t.Fatal("ReduceMotion nav selection did not smoothly fade over ~150ms")
+	}
+
+	// Under ReduceMotion, switching Arknights -> Endfield also fades in place with zero movement through gap.
+	endBefore := regionPixels(view, int(endBtn.X+2), int(endBtn.Y+2), int(endBtn.X+10), int(endBtn.Y+10))
+	rmBetweenBefore := regionPixels(view, betweenX0, betweenY0, betweenX1, betweenY1)
+	if err := view.Click("明日方舟：终末地"); err != nil {
+		t.Fatal(err)
+	}
+	view.Move(1070, 10)
+	view.Advance(64 * time.Millisecond)
+	view.Frame()
+	if !bytes.Equal(rmBetweenBefore, regionPixels(view, betweenX0, betweenY0, betweenX1, betweenY1)) {
+		t.Fatal("ReduceMotion slid indicator between game tabs instead of cross-fading in place")
+	}
+	endMid := regionPixels(view, int(endBtn.X+2), int(endBtn.Y+2), int(endBtn.X+10), int(endBtn.Y+10))
+	view.Advance(150 * time.Millisecond)
+	view.Frame()
+	endSettled := regionPixels(view, int(endBtn.X+2), int(endBtn.Y+2), int(endBtn.X+10), int(endBtn.Y+10))
+	if bytes.Equal(endBefore, endSettled) || bytes.Equal(endBefore, endMid) || bytes.Equal(endMid, endSettled) {
+		t.Fatal("ReduceMotion game-to-game selection did not smoothly fade over ~150ms")
 	}
 }
 
@@ -217,33 +284,33 @@ func TestCrossPageAccentAndSettingsContinuity(t *testing.T) {
 			view := ui.NewTester(a.View, 1080, 700)
 			view.SetDark(dark)
 
-			// Locate primary button inside launch card on Endfield (#fffa00).
+			// Locate primary button inside launch card on Endfield (single restrained accent #0071E3).
 			actionBtn, ok := view.Find("下载游戏")
 			if !ok {
 				t.Fatal("primary download button missing on Endfield")
 			}
 			sampleBtn := func() color.RGBA {
-				return view.Image().RGBAAt(int(actionBtn.X+4), int(actionBtn.Y+4))
+				return view.Image().RGBAAt(int(actionBtn.X+12), int(actionBtn.Y+12))
 			}
 			endfieldColor := sampleBtn()
+			wantAccent := color.RGBA{R: 0x00, G: 0x71, B: 0xe3, A: 0xff}
+			if endfieldColor != wantAccent {
+				t.Fatalf("Endfield primary accent = %+v, want single accent %+v", endfieldColor, wantAccent)
+			}
 
-			// Switch Endfield -> Arknights (#18d1ff): accent interpolates smoothly.
+			// Switch Endfield -> Arknights: keeps the same restrained single accent across pages.
 			if err := view.Click("明日方舟"); err != nil {
 				t.Fatal(err)
 			}
-			view.Advance(160 * time.Millisecond)
+			view.Advance(360 * time.Millisecond)
 			view.Frame()
-			midColor := sampleBtn()
-
-			view.Advance(200 * time.Millisecond)
-			view.Frame()
-			arknightsColor := sampleBtn()
-			if endfieldColor == arknightsColor {
-				t.Fatalf("game accent colors did not differ: %+v", endfieldColor)
+			arkActionBtn, ok := view.Find("下载游戏")
+			if !ok {
+				t.Fatal("primary download button missing on Arknights")
 			}
-			if midColor == endfieldColor || midColor == arknightsColor {
-				t.Fatalf("accent color jumped instead of interpolating: endfield=%+v mid=%+v arknights=%+v",
-					endfieldColor, midColor, arknightsColor)
+			arknightsColor := view.Image().RGBAAt(int(arkActionBtn.X+12), int(arkActionBtn.Y+12))
+			if arknightsColor != wantAccent {
+				t.Fatalf("Arknights primary accent = %+v, want consistent single accent %+v", arknightsColor, wantAccent)
 			}
 
 			// Rapid game clicks preserve bottom-right launch card alignment.
@@ -259,7 +326,7 @@ func TestCrossPageAccentAndSettingsContinuity(t *testing.T) {
 			}
 			view.Advance(350 * time.Millisecond)
 			card, ok := view.Find("游戏启动卡片")
-			if !ok || card.X+card.W != 1080-36 || card.Y+card.H != 700-36 {
+			if !ok || card.X+card.W != 1080-pagePadding || card.Y+card.H != 700-pagePadding {
 				t.Fatalf("launch card drifted after rapid game switching: %+v", card)
 			}
 
@@ -294,7 +361,7 @@ func TestCrossPageAccentAndSettingsContinuity(t *testing.T) {
 			}
 			view.Advance(350 * time.Millisecond)
 			card, ok = view.Find("游戏启动卡片")
-			if !ok || card.X+card.W != 1080-36 || card.Y+card.H != 700-36 {
+			if !ok || card.X+card.W != 1080-pagePadding || card.Y+card.H != 700-pagePadding {
 				t.Fatalf("launch card did not return cleanly from settings: %+v", card)
 			}
 			_ = lastGlassKind
@@ -347,7 +414,7 @@ func TestLaunchCardHeightTransitionSyncsGlassAndResistsSidebarDrift(t *testing.T
 		t.Fatalf("launch card height did not animate continuously: before=%v mid=%v expanded=%v",
 			cardBefore.H, cardMid.H, cardExpanded.H)
 	}
-	if math.Abs(float64((cardMid.Y+cardMid.H)-(700-36))) > 0.5 || cardMid.X+cardMid.W != 1080-36 {
+	if math.Abs(float64((cardMid.Y+cardMid.H)-(700-pagePadding))) > 0.5 || cardMid.X+cardMid.W != 1080-pagePadding {
 		t.Fatalf("launch card lost bottom-right alignment mid-growth: %+v", cardMid)
 	}
 	if !rectNear(glassMid, cardMid, 1e-3) {
@@ -380,7 +447,7 @@ func TestLaunchCardHeightTransitionSyncsGlassAndResistsSidebarDrift(t *testing.T
 	view.Advance(64 * time.Millisecond)
 	view.Frame()
 	cardDuringSidebar, _ := view.Find("游戏启动卡片")
-	if cardDuringSidebar.X+cardDuringSidebar.W != 1080-36 {
+	if cardDuringSidebar.X+cardDuringSidebar.W != 1080-pagePadding {
 		t.Fatalf("launch card drifted horizontally during sidebar collapse: %+v", cardDuringSidebar)
 	}
 }
@@ -391,14 +458,16 @@ func TestButtonColorTransitionsAndPlaybackIconHandoff(t *testing.T) {
 	view := ui.NewTester(a.View, 1080, 700)
 
 	// 1. Button hover/press color interpolates smoothly without moving or scaling.
-	view.Move(1070, 10)
-	view.Advance(200 * time.Millisecond)
+	// Hover the launch card first so intent-revealed playback control is visible before sampling hover transition.
+	card, _ := view.Find("游戏启动卡片")
+	view.Move(card.X+16, card.Y+16)
+	view.Advance(220 * time.Millisecond)
 	btnRect, ok := view.Find("暂停视频背景")
 	if !ok {
 		t.Fatal("playback button missing")
 	}
 	sampleBg := func() color.RGBA {
-		return view.Image().RGBAAt(int(btnRect.X+4), int(btnRect.Y+4))
+		return view.Image().RGBAAt(int(btnRect.X+10), int(btnRect.Y+10))
 	}
 	restColor := sampleBg()
 
@@ -419,7 +488,7 @@ func TestButtonColorTransitionsAndPlaybackIconHandoff(t *testing.T) {
 	}
 
 	// 2. Video playback icon handoff (pauseIcon <-> playIcon).
-	view.Move(1070, 10)
+	view.Move(card.X+16, card.Y+16)
 	view.Advance(200 * time.Millisecond)
 	iconBox := func() []byte {
 		return regionPixels(view, int(btnRect.X+10), int(btnRect.Y+10), int(btnRect.X+btnRect.W-10), int(btnRect.Y+btnRect.H-10))
@@ -429,7 +498,7 @@ func TestButtonColorTransitionsAndPlaybackIconHandoff(t *testing.T) {
 	if err := view.Click("暂停视频背景"); err != nil {
 		t.Fatal(err)
 	}
-	view.Move(1070, 10)
+	view.Move(card.X+16, card.Y+16)
 	view.Advance(64 * time.Millisecond)
 	view.Frame()
 	midIconPixels := iconBox()
@@ -449,12 +518,12 @@ func TestButtonColorTransitionsAndPlaybackIconHandoff(t *testing.T) {
 	if err := view.Click("播放视频背景"); err != nil {
 		t.Fatal(err)
 	}
-	view.Move(1070, 10)
+	view.Move(card.X+16, card.Y+16)
 	view.Advance(48 * time.Millisecond)
 	if err := view.Click("暂停视频背景"); err != nil {
 		t.Fatal(err)
 	}
-	view.Move(1070, 10)
+	view.Move(card.X+16, card.Y+16)
 	view.Advance(250 * time.Millisecond)
 	if !a.videoPaused {
 		t.Fatal("rapid playback toggle lost final paused state")
@@ -462,6 +531,7 @@ func TestButtonColorTransitionsAndPlaybackIconHandoff(t *testing.T) {
 
 	// 3. Under ReduceMotion, programmatic playback icon switch fades smoothly within 150ms.
 	view.SetPreferences(ui.Preferences{ReduceMotion: true})
+	view.Move(card.X+16, card.Y+16)
 	view.Advance(200 * time.Millisecond)
 	rmPlay := iconBox()
 	a.videoPaused = false
@@ -503,7 +573,7 @@ func TestKeyboardNavigationUsesShortenedDurationAndReduceMotionRemovesShift(t *t
 	}
 	// Card must already sit at its final bottom-right coordinates (no vertical shift under ReduceMotion).
 	cardAtStart, ok := view.Find("游戏启动卡片")
-	if !ok || cardAtStart.X+cardAtStart.W != 1080-36 || cardAtStart.Y+cardAtStart.H != 700-36 {
+	if !ok || cardAtStart.X+cardAtStart.W != 1080-pagePadding || cardAtStart.Y+cardAtStart.H != 700-pagePadding {
 		t.Fatalf("ReduceMotion page switch should not vertically displace launch card: %+v", cardAtStart)
 	}
 	view.Advance(160 * time.Millisecond)
