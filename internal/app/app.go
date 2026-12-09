@@ -3,6 +3,7 @@ package app
 
 import (
 	"math"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -122,6 +123,8 @@ type App struct {
 	onOpenUpdate        func()
 	accentColor         ui.Color
 	accentAuto          bool
+	accentPickerOpen    bool
+	onAccentColorChange func(string)
 
 	// Desktop multi-level menu & intent-reveal interaction state.
 	launchMenu       desktopMenuState
@@ -158,6 +161,50 @@ func New() *App {
 		launchModes:  make(map[string]LaunchModeState),
 		runtime:      RuntimeState{Stage: "checking"},
 		launchMenu:   newDesktopMenuState(),
+	}
+}
+
+// SetAccentColor restores or sets the active accent color from "auto" or a #RRGGBB hex string.
+// Empty or invalid values fall back to the default Apple Blue accent.
+func (a *App) SetAccentColor(hex string) {
+	if strings.EqualFold(strings.TrimSpace(hex), accentModeAuto) {
+		a.accentAuto = true
+		return
+	}
+	a.accentAuto = false
+	if c, ok := parseAccentHex(hex); ok {
+		a.accentColor = c
+		return
+	}
+	a.accentColor = ui.Hex(defaultAccentHex)
+}
+
+// AccentColor returns "auto" when per-game adaptive accent is active, or lowercase #rrggbb.
+func (a *App) AccentColor() string {
+	if a.accentAuto {
+		return accentModeAuto
+	}
+	return formatHexColor(a.accentColor)
+}
+
+// OnAccentColorChange registers a callback invoked when the user selects a new accent color.
+func (a *App) OnAccentColorChange(fn func(string)) {
+	a.onAccentColorChange = fn
+}
+
+func (a *App) applyAccentAuto() {
+	a.accentAuto = true
+	if a.onAccentColorChange != nil {
+		a.onAccentColorChange(accentModeAuto)
+	}
+}
+
+func (a *App) applyAccentColor(c ui.Color) {
+	opaque := ui.RGB(c.R, c.G, c.B)
+	a.accentAuto = false
+	a.accentColor = opaque
+	if a.onAccentColorChange != nil {
+		a.onAccentColorChange(formatHexColor(opaque))
 	}
 }
 
@@ -199,6 +246,7 @@ func (a *App) navigate(destination page) {
 func (a *App) navigateInput(destination page, keyboard bool) {
 	if destination != a.page {
 		a.launchMenu.reset()
+		a.accentPickerOpen = false
 		a.prevPage = a.page
 		a.page = destination
 		a.pageSeq++
@@ -1096,6 +1144,135 @@ func (a *App) settingsRow(
 	})
 }
 
+func (a *App) accentSettings(c *ui.Context) {
+	t := c.Theme()
+	activeHex := formatHexColor(a.accentColor)
+	innerEdge := ui.Hex("#181818").Alpha(.10)
+	if t.Dark {
+		innerEdge = ui.Hex("#ffffff").Alpha(.14)
+	}
+	readout := accentPresetName(a.accentColor)
+	if a.accentAuto {
+		readout = "自动"
+	}
+	a.settingsRow(c, "accent-settings", "主题色", func() {
+		ui.Row(c).FillWidth().Gap(space3).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Gap(space1).AlignItems(ui.Center).Children(func() {
+				// Auto per-game accent swatch: split Arknights Cyan / Endfield Yellow hemisphere circle.
+				autoSelected := a.accentAuto
+				autoBtn := ui.ButtonBase(c.Key("accent-auto")).Size(swatchSize, swatchSize).
+					Radius(swatchSize/2).Background(ui.Transparent).Border(0, ui.Transparent).
+					FocusRing(false).Cursor(ui.CursorPointer).
+					Label("主题色：自动").Selected(autoSelected).
+					OnClick(func() { a.applyAccentAuto() })
+				tooltip(c, autoBtn, "自动（随游戏切换）")
+				autoFocused := autoBtn.FocusVisible()
+				autoHovered := autoBtn.Hovered()
+				autoBtn.Draw(func(painter *ui.Painter, r ui.Rect) {
+					dot := ui.Rect{X: r.X + space1, Y: r.Y + space1, W: r.W - space1*2, H: r.H - space1*2}
+					painter.Clip(dot, dot.W/2, func() {
+						half := dot.W / 2
+						painter.Fill(ui.Rect{X: dot.X, Y: dot.Y, W: half, H: dot.H}, ui.Hex(arknightsAccentHex), 0)
+						painter.Fill(ui.Rect{X: dot.X + half, Y: dot.Y, W: dot.W - half, H: dot.H}, ui.Hex(endfieldAccentHex), 0)
+					})
+					painter.Stroke(dot, innerEdge, dot.W/2, 1)
+					ring := ui.Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: r.H - 2}
+					if autoSelected {
+						painter.Stroke(ring, t.Text, ring.W/2, 1.5)
+					} else if autoHovered {
+						painter.Stroke(ring, t.TextMuted.Alpha(.45), ring.W/2, 1.5)
+					}
+					if autoFocused {
+						painter.Stroke(r, t.Focus, r.W/2, 1.5)
+					}
+				})
+
+				matchedPreset := autoSelected
+				for _, preset := range accentPresets {
+					p := preset
+					isSelected := !a.accentAuto && activeHex == p.hex
+					if isSelected {
+						matchedPreset = true
+					}
+					swatchColor := p.color
+					if t.Dark && relativeLuminance(swatchColor) < 0.045 {
+						swatchColor = ui.Hex("#e5e5ea")
+					}
+					btn := ui.ButtonBase(c.Key("accent-"+p.key)).Size(swatchSize, swatchSize).
+						Radius(swatchSize/2).Background(ui.Transparent).Border(0, ui.Transparent).
+						FocusRing(false).Cursor(ui.CursorPointer).
+						Label("主题色：" + p.name).Selected(isSelected).
+						OnClick(func() { a.applyAccentColor(p.color) })
+					tooltip(c, btn, p.tooltip)
+					focused := btn.FocusVisible()
+					hovered := btn.Hovered()
+					btn.Draw(func(painter *ui.Painter, r ui.Rect) {
+						dot := ui.Rect{X: r.X + space1, Y: r.Y + space1, W: r.W - space1*2, H: r.H - space1*2}
+						painter.Fill(dot, swatchColor, dot.W/2)
+						painter.Stroke(dot, innerEdge, dot.W/2, 1)
+						ring := ui.Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: r.H - 2}
+						if isSelected {
+							painter.Stroke(ring, t.Text, ring.W/2, 1.5)
+						} else if hovered {
+							painter.Stroke(ring, t.TextMuted.Alpha(.45), ring.W/2, 1.5)
+						}
+						if focused {
+							painter.Stroke(r, t.Focus, r.W/2, 1.5)
+						}
+					})
+				}
+
+				ui.Box(c).Width(space1).Shrink(0)
+				// Concentric capsule trigger (14px outer / 4px inset / 10px inner) paired directly
+				// with MyGo's native PopoverBase and opaque accentColorPicker.
+				isCustom := !matchedPreset
+				previewColor := a.activeAccentColor()
+				if t.Dark && relativeLuminance(previewColor) < 0.045 {
+					previewColor = ui.Hex("#e5e5ea")
+				}
+				well := ui.ButtonBase(c.Key("accent-color-well")).Size(swatchWellWidth, swatchSize).
+					Radius(swatchSize/2).Background(ui.Transparent).Border(0, ui.Transparent).
+					FocusRing(false).Cursor(ui.CursorPointer).
+					Role(ui.RoleColorWell).Label("自定义主题色").Expanded(a.accentPickerOpen).
+					OnClick(func() { a.accentPickerOpen = !a.accentPickerOpen })
+				wellFocused := well.FocusVisible()
+				wellHovered := well.Hovered()
+				wellOpen := a.accentPickerOpen
+				well.Draw(func(painter *ui.Painter, r ui.Rect) {
+					dot := ui.Rect{X: r.X + space1, Y: r.Y + space1, W: r.W - space1*2, H: r.H - space1*2}
+					innerR := dot.H / 2
+					painter.Fill(dot, previewColor, innerR)
+					painter.Stroke(dot, innerEdge, innerR, 1)
+
+					ring := ui.Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: r.H - 2}
+					ringR := ring.H / 2
+					switch {
+					case isCustom || wellOpen:
+						painter.Stroke(ring, t.Text, ringR, 1.5)
+					case wellHovered:
+						painter.Stroke(ring, t.TextMuted.Alpha(.65), ringR, 1.5)
+					default:
+						painter.Stroke(ring, t.Border, ringR, 1.5)
+					}
+					if wellFocused {
+						painter.Stroke(r, t.Focus, r.H/2, 1.5)
+					}
+				})
+				tooltip(c, well, "自定义主题色")
+
+				colors := applePalette(*t)
+				ui.PopoverBase(c.Key("accent-color-popover"), well, &a.accentPickerOpen, func(panel ui.Element) {
+					panel.Margin(space2, 0, 0, 0).Padding(space4).Radius(radiusLarge).
+						Background(colors.cardPanel).Border(1, t.Border).
+						Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.14))
+					a.accentColorPicker(c)
+				})
+			})
+			ui.Text(c, readout).FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted).SingleLine()
+		})
+	}, nil, nil)
+}
+
 func (a *App) directorySettings(c *ui.Context) {
 	t := c.Theme()
 	path := a.downloadDirectory
@@ -1156,6 +1333,7 @@ func (a *App) runtimeSettings(c *ui.Context) {
 
 func (a *App) settings(c *ui.Context) {
 	a.settingsGroup(c, "settings-group-general", "通用", func() {
+		a.accentSettings(c)
 		a.directorySettings(c)
 	})
 	a.settingsModuleSeparator(c, "settings-sep-1")
