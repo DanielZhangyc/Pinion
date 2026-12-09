@@ -8,7 +8,7 @@ Pinion 使用 MyGo、FineWine / Wine、DXMT、MoltenVK 等开源组件。Go 依�
 
 更新检查使用 Go 官方 `golang.org/x/mod/semver` 比较版本，BSD 许可全文见 [go-mod.txt](go-mod.txt)。
 
-界面色板采用 [Radix Colors](https://github.com/radix-ui/colors) 的 sRGB 色值，MIT 许可全文见同目录的 [radix-colors.txt](radix-colors.txt)。游戏强调色来自[明日方舟官网](https://ak.hypergryph.com/)和[终末地官网](https://endfield.hypergryph.com/)。
+界面字体使用 [Vercel Geist](https://github.com/vercel/geist-font)（SIL Open Font License 1.1），界面图标采用 [Reicon](https://reicon.dev)（MIT 许可）。历史色板参考过 [Radix Colors](https://github.com/radix-ui/colors)，MIT 许可全文保留于同目录的 [radix-colors.txt](radix-colors.txt)。
 
 ## 游戏素材
 

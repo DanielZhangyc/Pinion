@@ -124,7 +124,7 @@ make dev
 - [FineWine](https://github.com/stoicswe/Endfield_FineWine) / [Wine](https://github.com/wine-mirror/wine)：Windows 游戏运行环境与兼容补丁。
 - [DXMT](https://github.com/3Shain/dxmt) / [MoltenVK](https://github.com/KhronosGroup/MoltenVK)：图形转换组件。
 - [HDiffPatch](https://github.com/sisong/HDiffPatch)：官方二进制差分的原生合成组件。
-- [Radix Colors](https://github.com/radix-ui/colors)：界面色板。
+- [Vercel Geist](https://github.com/vercel/geist-font) / [Reicon](https://reicon.dev) / [Radix Colors](https://github.com/radix-ui/colors)：界面字体、图标与色板参考。
 - 游戏标志与背景的来源见[第三方声明](resources/licenses/third-party.md)。
 
 ## 许可证
