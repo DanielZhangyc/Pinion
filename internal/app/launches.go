@@ -454,6 +454,12 @@ func (a *App) launchDetails(c *ui.Context, secondaryOpacity float32) {
 	details.Children(func() {
 		a.gameUpdateDetailsIn(c, details, wasMounted)
 		a.launchModeControls(c)
+		if game == "endfield" {
+			hasError := a.endfieldGraphicsLoadError != "" || a.endfieldGraphicsSaveError != ""
+			cardRevealRow(c, details, wasMounted, "graphics-error-endfield", hasError, space3, 0, false, func() {
+				a.endfieldGraphicsErrors(c)
+			})
+		}
 		cardRevealRow(c, details, wasMounted, "launch-failure-"+game, s.Stage == "failed", space4, 0, false, func() {
 			ui.Row(c).FillWidth().Gap(space3).AlignItems(ui.Center).Children(func() {
 				failure := ui.Text(c, "启动失败").Grow(1).FontSize(fontBody).FontWeight(weightMedium).TextColor(c.Theme().Danger)
