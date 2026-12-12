@@ -12,13 +12,23 @@ import (
 )
 
 const (
-	bootstrapVersion          = "2"
+	bootstrapVersion          = "3"
 	endfieldWindowsDirectory  = `C:\GryphEndfield`
 	endfieldWindowsExecutable = endfieldWindowsDirectory + `\Endfield.exe`
 )
 
 //go:embed assets/endfield-bootstrap.exe
 var endfieldBootstrap []byte
+
+func endfieldBootstrapArgs(parent, graphicsArg string, screenArgs []string) ([]string, error) {
+	if parent == "" {
+		return nil, errors.New("终末地启动组件缺少 Games.exe 路径")
+	}
+	if graphicsArg != "-force-d3d11" && graphicsArg != "-force-vulkan" {
+		return nil, fmt.Errorf("终末地启动组件不支持图形参数 %q", graphicsArg)
+	}
+	return append([]string{parent, endfieldWindowsExecutable, endfieldWindowsDirectory, graphicsArg}, screenArgs...), nil
+}
 
 func bootstrapIdentity() string {
 	return fmt.Sprintf("%x", sha256.Sum256(endfieldBootstrap))

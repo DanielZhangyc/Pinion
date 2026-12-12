@@ -381,7 +381,10 @@ func StartWithOptions(ctx context.Context, game download.GameID, downloadRoot st
 		if err != nil {
 			return nil, fmt.Errorf("准备终末地启动组件：%w", err)
 		}
-		args = append([]string{parent, endfieldWindowsExecutable, endfieldWindowsDirectory}, screenArgs...)
+		args, err = endfieldBootstrapArgs(parent, p.argument, screenArgs)
+		if err != nil {
+			return nil, err
+		}
 		if _, err := fmt.Fprintf(logFile, "Bootstrap: version=%s sha256=%s\nBootstrap path: %s\nOfficial parent: %s\nMapped game: %s\n", bootstrapVersion, bootstrapIdentity(), entry, parent, endfieldWindowsExecutable); err != nil {
 			return nil, err
 		}

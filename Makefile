@@ -19,7 +19,7 @@ $(HPATCH): tools/hpatch/main.c $(wildcard $(HPATCH_SOURCE)/*.h) $(HPATCH_SOURCE)
 
 $(BOOTSTRAP): tools/endfield-bootstrap/main.c Makefile
 	mkdir -p $(@D)
-	direnv exec . $(MINGW_CC) -std=c11 -O2 -Wall -Wextra -Werror -municode -fno-ident -frandom-seed=gryph-endfield-bootstrap-v1 -Wl,--no-insert-timestamp $< -o $@.tmp -lshlwapi
+	direnv exec . $(MINGW_CC) -std=c11 -O2 -Wall -Wextra -Werror -municode -fno-ident -frandom-seed=gryph-endfield-bootstrap-v3 -Wl,--no-insert-timestamp $< -o $@.tmp -lshlwapi
 	mv $@.tmp $@
 
 dev: assets

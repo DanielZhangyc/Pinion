@@ -113,9 +113,10 @@ int wmain(int argc, wchar_t **argv)
     int argument = job_test ? 2 : 1;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (!job_test && (argc < 4 || argc > 11)) {
-        fputs("Usage: gryph-endfield-bootstrap-r2.exe <absolute Games.exe> <absolute Endfield.exe> <absolute game cwd> [-screen-fullscreen 0 -screen-width W -screen-height H]\n"
-              "   or: gryph-endfield-bootstrap-r2.exe --job-test <absolute Games.exe> <absolute system cmd.exe> <absolute cwd>\n", stderr);
+    if (!job_test && (argc < 5 || argc > 12 ||
+                      (wcscmp(argv[4], L"-force-d3d11") && wcscmp(argv[4], L"-force-vulkan")))) {
+        fputs("Usage: gryph-endfield-bootstrap.exe <absolute Games.exe> <absolute Endfield.exe> <absolute game cwd> <-force-d3d11|-force-vulkan> [-screen-fullscreen 0 -screen-width W -screen-height H]\n"
+              "   or: gryph-endfield-bootstrap.exe --job-test <absolute Games.exe> <absolute system cmd.exe> <absolute cwd>\n", stderr);
         return 2;
     }
     if (validate_path(argv[argument], 0, "official Games.exe") ||
@@ -129,14 +130,18 @@ int wmain(int argc, wchar_t **argv)
     }
     /* The test mode runs the real Windows cmd/ping programs for about 30s,
      * then exits with 7. It does not impersonate a game or exercise the SDK. */
-    length = swprintf(game_command, COUNT(game_command), job_test ?
-                      L"\"%ls\" /d /c \"ping -n 31 127.0.0.1 >nul && exit /b 7\"" :
-                      L"\"%ls\" -launcher_lang=zh-cn -force-vulkan -launcher_sub_channel=1", argv[argument + 1]);
+    if (job_test) {
+        length = swprintf(game_command, COUNT(game_command),
+                          L"\"%ls\" /d /c \"ping -n 31 127.0.0.1 >nul && exit /b 7\"", argv[argument + 1]);
+    } else {
+        length = swprintf(game_command, COUNT(game_command),
+                          L"\"%ls\" -launcher_lang=zh-cn %ls -launcher_sub_channel=1", argv[argument + 1], argv[4]);
+    }
     if (length < 0 || (size_t)length >= COUNT(game_command)) {
         fputs("FAIL game command line exceeds its buffer\n", stderr);
         return 2;
     }
-    if (!job_test && argc > 4 && append_screen_args(game_command, COUNT(game_command), 4, argc, argv)) {
+    if (!job_test && argc > 5 && append_screen_args(game_command, COUNT(game_command), 5, argc, argv)) {
         return 2;
     }
 
