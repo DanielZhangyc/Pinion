@@ -20,12 +20,13 @@ import (
 // All fields except the immutable services/context belong to the UI thread.
 // store is goroutine-safe and shared across controllers.
 type launches struct {
-	window  *mygo.Window
-	screen  *app.App
-	ctx     context.Context
-	store   *settings.Store
-	games   map[string]*gameLaunch
-	onGames func(bool, error)
+	window           *mygo.Window
+	screen           *app.App
+	ctx              context.Context
+	store            *settings.Store
+	games            map[string]*gameLaunch
+	onGames          func(bool, error)
+	graphicsSnapshot func() (*settings.EndfieldGraphics, bool)
 }
 
 type gameLaunch struct {
@@ -44,12 +45,12 @@ var launchGames = []struct {
 	{download.Endfield, "明日方舟：终末地", "Endfield.exe"},
 }
 
-func startLaunches(window *mygo.Window, screen *app.App, store *settings.Store, onGames func(bool, error)) (*launches, error) {
+func startLaunches(window *mygo.Window, screen *app.App, store *settings.Store, onGames func(bool, error), graphicsSnapshot func() (*settings.EndfieldGraphics, bool)) (*launches, error) {
 	if store == nil {
 		return nil, errors.New("settings store is nil")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	l := &launches{window: window, screen: screen, ctx: ctx, store: store, games: make(map[string]*gameLaunch), onGames: onGames}
+	l := &launches{window: window, screen: screen, ctx: ctx, store: store, games: make(map[string]*gameLaunch), onGames: onGames, graphicsSnapshot: graphicsSnapshot}
 	for _, game := range launchGames {
 		l.games[string(game.id)] = &gameLaunch{}
 	}
@@ -172,36 +173,65 @@ func launchTitle(game string) string {
 	return game
 }
 
-func (l *launches) start(game string) {
+type launchRequest struct {
+	game        download.GameID
+	mode        app.LaunchModeState
+	graphics    *settings.EndfieldGraphics
+	hasSnapshot bool
+}
+
+func (l *launches) prepareLaunch(game string) (launchRequest, bool) {
 	g, ok := l.games[game]
 	if !ok || g.active || g.state.Stage == "running" || !l.screen.RuntimeReady() || !l.screen.GameLaunchable(game) {
-		return
+		return launchRequest{}, false
 	}
-	modeState := l.screen.LaunchMode(game)
+	req := launchRequest{game: download.GameID(game), mode: l.screen.LaunchMode(game)}
+	if req.game == download.Endfield {
+		req.graphics, req.hasSnapshot = l.graphicsSnapshot()
+	}
 	g.active = true
 	g.observed = false
 	g.state = app.LaunchState{Stage: "preparing"}
 	l.publish(game)
+	return req, true
+}
+
+func (l *launches) loadLaunchSettings(req launchRequest) (string, launch.Options, error) {
+	prefs, err := l.store.Load()
+	if err != nil {
+		return "", launch.Options{}, err
+	}
+	if req.hasSnapshot {
+		prefs.Games.EndfieldGraphics = req.graphics
+	}
+	opts, err := launch.OptionsFromSettings(prefs, req.game)
+	if err != nil {
+		return "", launch.Options{}, err
+	}
+	if req.mode.Mode != "" {
+		opts.Mode = settings.LaunchMode(req.mode.Mode)
+	}
+	if req.mode.Resolution != "" {
+		opts.ScriptingResolution = req.mode.Resolution
+	}
+	return prefs.Downloads.Directory, opts, nil
+}
+
+func (l *launches) start(game string) {
+	req, ok := l.prepareLaunch(game)
+	if !ok {
+		return
+	}
+	g := l.games[game]
 	go func() {
-		prefs, err := l.store.Load()
+		directory, opts, err := l.loadLaunchSettings(req)
 		if err != nil {
 			l.finish(game, err)
 			return
-		}
-		opts, err := launch.OptionsFromSettings(prefs, download.GameID(game))
-		if err != nil {
-			l.finish(game, err)
-			return
-		}
-		if modeState.Mode != "" {
-			opts.Mode = settings.LaunchMode(modeState.Mode)
-		}
-		if modeState.Resolution != "" {
-			opts.ScriptingResolution = modeState.Resolution
 		}
 		ctx, cancel := context.WithTimeout(l.ctx, 15*time.Minute)
 		defer cancel()
-		session, err := launch.StartWithOptions(ctx, download.GameID(game), prefs.Downloads.Directory, opts, func(path string) {
+		session, err := launch.StartWithOptions(ctx, req.game, directory, opts, func(path string) {
 			l.update(func() { g.state.LogPath = path; l.publish(game) })
 		})
 		if err != nil {

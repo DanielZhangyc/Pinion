@@ -6,12 +6,118 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 
 	"pinion/internal/app"
 	"pinion/internal/gamewatch"
+	"pinion/internal/launch"
+	"pinion/internal/paths"
 	"pinion/internal/settings"
 )
+
+func TestLaunchGraphicsSnapshot(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(paths.DataRootEnvironment, root)
+	for _, game := range []string{"arknights", "endfield"} {
+		lock, err := os.Create(filepath.Join(root, game+"-launch.lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := lock.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, initial string
+		editFirst     bool
+	}{
+		{"edit-before-launch", "dxmt", true},
+		{"repair-before-launch", "bad", true},
+		{"edit-after-launch", "dxmt", false},
+		{"repair-after-launch", "bad", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := settings.New(filepath.Join(t.TempDir(), "settings.json"))
+			if err := store.Update(func(p *settings.Settings) error {
+				p.Games.EndfieldGraphics = &settings.EndfieldGraphics{Backend: tc.initial, FrameCap: new(60)}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			screen := app.New()
+			d := &downloads{screen: screen, store: store, jobs: make(map[string]*downloadJob)}
+			prefs, err := d.loadSettings()
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.applyLoadedSettings(nil, nil, prefs, nil)
+			l := &launches{store: store, screen: screen, graphicsSnapshot: d.graphicsSnapshot, games: map[string]*gameLaunch{"arknights": {}, "endfield": {}}}
+			screen.SetRuntime(app.RuntimeState{Stage: "ready"})
+			screen.SetDownload("endfield", app.DownloadState{Stage: "completed"})
+			screen.SetDownload("arknights", app.DownloadState{Stage: "completed"})
+			prepare := func(game string) launchRequest {
+				t.Helper()
+				req, ok := l.prepareLaunch(game)
+				if !ok || !screen.GameBusy(game) {
+					t.Fatal("launch did not enter preparing")
+				}
+				return req
+			}
+			check := func(req launchRequest, backend string) {
+				t.Helper()
+				dir, opts, loadErr := l.loadLaunchSettings(req)
+				if backend == "bad" {
+					if loadErr == nil || !strings.Contains(loadErr.Error(), "games.endfield_graphics.backend") {
+						t.Fatalf("invalid frozen settings accepted: %v", loadErr)
+					}
+					opts.EndfieldGraphics = req.graphics
+				} else if loadErr != nil {
+					t.Fatal(loadErr)
+				} else if backend == "" {
+					if opts.EndfieldGraphics != nil {
+						t.Fatal("Arknights inherited Endfield settings")
+					}
+				} else if opts.EndfieldGraphics == nil || opts.EndfieldGraphics.Backend != backend {
+					t.Fatalf("graphics = %+v, want %s", opts.EndfieldGraphics, backend)
+				}
+				session, startErr := launch.StartWithOptions(t.Context(), req.game, dir, opts, nil)
+				if session != nil {
+					t.Fatal("launch passed isolated lock")
+				}
+				if backend == "bad" {
+					if startErr == nil || !strings.Contains(startErr.Error(), "games.endfield_graphics.backend") {
+						t.Fatalf("invalid launch reached lock: %v", startErr)
+					}
+				} else if !errors.Is(startErr, launch.ErrAlreadyRunning) {
+					t.Fatalf("valid launch did not reach lock: %v", startErr)
+				}
+				l.games[string(req.game)].finish(string(req.game), false, startErr)
+				l.publish(string(req.game))
+			}
+			check(prepare("arknights"), "")
+			next := screen.EndfieldGraphics()
+			next.Backend = "vulkan"
+			if tc.editFirst {
+				d.stageGraphics(next)
+				check(prepare("endfield"), "vulkan")
+			} else {
+				inFlight := prepare("endfield")
+				if err := d.saveGraphics(d.stageGraphics(next)); err != nil {
+					t.Fatal(err)
+				}
+				check(inFlight, tc.initial)
+				check(prepare("endfield"), "vulkan")
+			}
+		})
+	}
+}
 
 func TestLaunchObservationWaitsForMainProcessAndCleanup(t *testing.T) {
 	const game = "arknights-bilibili"

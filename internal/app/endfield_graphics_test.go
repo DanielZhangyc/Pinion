@@ -1,0 +1,197 @@
+package app
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+)
+
+const (
+	graphicsPanel = "终末地图形与性能"
+	graphicsReset = "恢复推荐默认"
+)
+
+func graphicsRect(t *testing.T, v *ui.Tester, label string) ui.Rect {
+	t.Helper()
+	r, ok := v.Find(label)
+	if !ok {
+		t.Fatalf("missing %q in %v", label, v.Texts())
+	}
+	return r
+}
+
+func graphicsClick(t *testing.T, v *ui.Tester, label string) {
+	t.Helper()
+	if err := v.Click(label); err != nil {
+		t.Fatal(err)
+	}
+	v.Frame()
+}
+
+func openGraphics(t *testing.T, v *ui.Tester) ui.Rect {
+	t.Helper()
+	card := graphicsRect(t, v, "游戏启动卡片")
+	v.Move(card.X+24, card.Y+24)
+	v.Advance(200 * time.Millisecond)
+	graphicsClick(t, v, "更多选项")
+	graphicsClick(t, v, "图形与性能")
+	return graphicsRect(t, v, graphicsPanel)
+}
+
+func TestEndfieldGraphics(t *testing.T) {
+	for _, size := range [][2]int{{860, 560}, {1080, 700}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := New()
+			a.SetRuntime(RuntimeState{Stage: "ready"})
+			a.SetAutomationRuntime(AutomationRuntimeState{Available: true})
+			a.SetDownload("endfield", DownloadState{Stage: "completed"})
+			a.SetLaunchMode("endfield", LaunchModeState{Mode: "automation"})
+			defaults := DefaultEndfieldGraphicsState()
+			defaults.WineDebug = true
+			a.SetEndfieldGraphics(defaults, false, nil)
+			var changes []EndfieldGraphicsState
+			a.OnChangeEndfieldGraphics(func(s EndfieldGraphicsState) { changes = append(changes, s) })
+			v := ui.NewTester(a.View, size[0], size[1])
+			openGraphics(t, v)
+			click := func(label string, want ...EndfieldGraphicsState) {
+				t.Helper()
+				changes = nil
+				graphicsClick(t, v, label)
+				if !slices.Equal(changes, want) {
+					t.Fatalf("%s: changes %+v, want %+v", label, changes, want)
+				}
+			}
+			scroll := func(dy float32) {
+				panel := graphicsRect(t, v, graphicsPanel)
+				v.Scroll(panel.X+panel.W/2, panel.Y+panel.H/2, 0, dy)
+				v.Advance(300 * time.Millisecond)
+			}
+			for _, label := range []string{"图形后端", "帧率上限", "MetalFX 超分"} {
+				graphicsRect(t, v, label)
+			}
+			click(graphicsReset)
+			if v.Focused(graphicsReset) {
+				t.Fatal("default reset took focus")
+			}
+			want := defaults
+			want.Backend = "vulkan"
+			click("Vulkan", want)
+			panel, card := graphicsRect(t, v, graphicsPanel), graphicsRect(t, v, "游戏启动卡片")
+			if panel.Y+panel.H > card.Y-8 {
+				t.Fatalf("panel %+v overlaps MAA card %+v", panel, card)
+			}
+			graphicsRect(t, v, "仅在使用 DX11 (DXMT) 时生效")
+			click("60 FPS")
+			click("空间超分")
+			click(graphicsReset, defaults)
+			for _, edit := range []func(*EndfieldGraphicsState){
+				func(s *EndfieldGraphicsState) { s.FrameCap = 0 },
+				func(s *EndfieldGraphicsState) { s.MetalFX = "spatial" },
+				func(s *EndfieldGraphicsState) { s.RetinaMode = false },
+				func(s *EndfieldGraphicsState) { s.MetalHUD = true },
+			} {
+				changed := defaults
+				edit(&changed)
+				a.SetEndfieldGraphics(changed, false, nil)
+				v.Frame()
+				click(graphicsReset, defaults)
+			}
+			want = defaults
+			want.FrameCap = 60
+			click("60 FPS", want)
+			want.MetalFX = "nvext"
+			click("DLSS → MetalFX（实验）", want)
+			graphicsRect(t, v, "依赖运行库 DXMT 修复，若黑屏请切回关闭")
+			scroll(500)
+			want.RetinaMode = false
+			click("Retina 高分屏模式", want)
+			want.MetalHUD = true
+			click("Metal 性能浮层（HUD）", want)
+			scroll(-500)
+			a.SetEndfieldGraphics(want, true, nil)
+			v.Frame()
+			for _, label := range []string{graphicsReset, "Vulkan", "120 FPS", "空间超分"} {
+				click(label)
+			}
+			scroll(500)
+			click("Retina 高分屏模式")
+			click("Metal 性能浮层（HUD）")
+			scroll(-500)
+			a.SetEndfieldGraphics(want, false, nil)
+			v.Frame()
+			click(graphicsReset, defaults)
+			a.SetEndfieldGraphics(defaults, false, errors.New("backend"))
+			v.Frame()
+			click(graphicsReset, defaults)
+			if a.endfieldGraphicsLoadError != "" {
+				t.Fatal("reset left load error")
+			}
+			v.Key(0, ui.KeyEscape)
+			if v.HasText(graphicsPanel) {
+				t.Fatal("Escape left panel open")
+			}
+			openGraphics(t, v)
+			v.ClickAt(card.X+24, card.Y+24)
+			if v.HasText(graphicsPanel) {
+				t.Fatal("outside click left panel open")
+			}
+			for _, dest := range []string{"明日方舟", "设置"} {
+				openGraphics(t, v)
+				graphicsClick(t, v, dest)
+				v.Advance(350 * time.Millisecond)
+				if v.HasText(graphicsPanel) || (dest == "明日方舟" && a.page != arknights) || (dest == "设置" && a.page != settings) {
+					t.Fatalf("single click did not navigate to %s and close panel", dest)
+				}
+				if dest == "明日方舟" {
+					graphicsClick(t, v, "更多选项")
+					graphicsRect(t, v, "启动选项菜单")
+				}
+				if v.HasText("图形与性能") {
+					t.Fatalf("graphics controls leaked onto %s", dest)
+				}
+				if dest == "明日方舟" {
+					v.Key(0, ui.KeyEscape)
+					graphicsClick(t, v, "明日方舟：终末地")
+					v.Advance(350 * time.Millisecond)
+				}
+			}
+		})
+	}
+}
+
+func TestEndfieldGraphicsErrors(t *testing.T) {
+	for _, size := range [][2]int{{860, 560}, {1080, 700}} {
+		for _, stage := range []string{"completed", "paused"} {
+			t.Run(fmt.Sprintf("%dx%d/%s", size[0], size[1], stage), func(t *testing.T) {
+				a := New()
+				a.SetRuntime(RuntimeState{Stage: "ready"})
+				a.SetDownload("endfield", DownloadState{Stage: stage, Updating: stage == "paused"})
+				a.SetLaunch("endfield", LaunchState{Stage: "running"})
+				a.SetEndfieldGraphics(DefaultEndfieldGraphicsState(), false, errors.New("load"))
+				a.SetEndfieldGraphicsSaveError(errors.New("save"))
+				v := ui.NewTester(a.View, size[0], size[1])
+				messages := []string{"图形设置无效，请重新选择或点击“恢复推荐默认”", "图形设置未保存，重启后可能恢复原设置"}
+				for _, msg := range messages {
+					graphicsRect(t, v, msg)
+				}
+				openGraphics(t, v)
+				graphicsRect(t, v, "终末地运行中，更改将在下次启动时生效")
+				for _, msg := range messages {
+					count := 0
+					for _, text := range v.Texts() {
+						if text == msg {
+							count++
+						}
+					}
+					if count != 2 {
+						t.Fatalf("expected %q on card and panel, got %d", msg, count)
+					}
+				}
+			})
+		}
+	}
+}

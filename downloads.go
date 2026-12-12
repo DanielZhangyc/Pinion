@@ -51,25 +51,38 @@ type accentSave struct {
 	hex string
 }
 
-type downloads struct {
-	window     *mygo.Window
-	screen     *app.App
-	store      *settings.Store
-	ctx        context.Context
-	directory  string
-	choosing   bool
-	generation uint64
-	nextToken  uint64
-	jobs       map[string]*downloadJob
-	// saving serializes downloads-side preference writes so latest-selection guards stay ordered.
-	saving  sync.Mutex
-	channel atomic.Pointer[channelSave]
-	accent  atomic.Pointer[accentSave]
+type graphicsSave struct {
+	graphics settings.ResolvedEndfieldGraphics
 }
 
-func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store) error {
+type directorySave struct {
+	channel   *channelSave
+	graphics  *graphicsSave
+	recovered bool
+}
+
+type downloads struct {
+	window         *mygo.Window
+	screen         *app.App
+	store          *settings.Store
+	ctx            context.Context
+	directory      string
+	choosing       bool
+	generation     uint64
+	nextToken      uint64
+	jobs           map[string]*downloadJob
+	activeGraphics *settings.EndfieldGraphics
+	graphicsLoaded bool
+	// saving serializes downloads-side preference writes so latest-selection guards stay ordered.
+	saving   sync.Mutex
+	channel  atomic.Pointer[channelSave]
+	accent   atomic.Pointer[accentSave]
+	graphics atomic.Pointer[graphicsSave]
+}
+
+func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store) (*downloads, error) {
 	if store == nil {
-		return errors.New("settings store is nil")
+		return nil, errors.New("settings store is nil")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &downloads{window: window, screen: screen, store: store, ctx: ctx, jobs: make(map[string]*downloadJob), choosing: true}
@@ -80,6 +93,8 @@ func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store)
 	screen.OnOpenDownload(d.openDirectory)
 	screen.OnSelectChannel(d.selectChannel)
 	screen.OnAccentColorChange(d.selectAccentColor)
+	screen.OnChangeEndfieldGraphics(d.changeEndfieldGraphics)
+	screen.SetEndfieldGraphics(app.DefaultEndfieldGraphicsState(), true, nil)
 	window.OnFocus(func() { d.update(d.checkGameUpdates) })
 	screen.SetDownloadDirectory("", true, nil)
 	initialChannel := d.channel.Load()
@@ -102,7 +117,11 @@ func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store)
 			}
 		}
 	}()
-	return nil
+	return d, nil
+}
+
+func (d *downloads) graphicsSnapshot() (*settings.EndfieldGraphics, bool) {
+	return d.activeGraphics.Clone(), d.graphicsLoaded
 }
 
 func (d *downloads) update(fn func()) {
@@ -175,7 +194,7 @@ func (d *downloads) chooseDirectory() {
 	d.screen.SetDownloadDirectory(d.directory, true, nil)
 	previous := d.directory
 	go func() {
-		var savedChannel *channelSave
+		var saved *directorySave
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent: d.window, Title: "选择游戏下载目录", ButtonLabel: "选择目录",
 			DefaultPath: previous, Directory: true, CreateDirectories: true,
@@ -184,7 +203,7 @@ func (d *downloads) chooseDirectory() {
 		if err == nil && len(paths) > 0 && d.ctx.Err() == nil {
 			directory, err = settings.ValidateDirectory(paths[0])
 			if err == nil {
-				savedChannel, err = d.saveDirectory(directory)
+				saved, err = d.saveDirectory(directory)
 			}
 		}
 		d.update(func() {
@@ -199,9 +218,7 @@ func (d *downloads) chooseDirectory() {
 				return
 			}
 			d.setDirectory(directory)
-			if savedChannel != nil {
-				d.channelSaved(savedChannel, nil)
-			}
+			d.directorySaved(saved)
 		})
 	}()
 }
@@ -232,11 +249,25 @@ func (d *downloads) applyLoadedSettings(initialChannel *channelSave, initialAcce
 	d.choosing = false
 	if err != nil {
 		log.Printf("load download settings: %v", err)
-		d.screen.SetDownloadDirectory("", false, formatLoadSettingsError(err))
+		message := formatLoadSettingsError(err)
+		d.screen.SetDownloadDirectory("", false, message)
+		d.screen.SetEndfieldGraphics(app.DefaultEndfieldGraphicsState(), false, message)
 		return
 	}
 	d.restoreChannel(initialChannel, prefs.Games.ArknightsChannel)
 	d.restoreAccentColor(initialAccent, prefs.Appearance.AccentColor)
+	resolved, graphicsErr := prefs.Games.EndfieldGraphics.Resolve()
+	state := app.EndfieldGraphicsState(resolved)
+	if graphicsErr != nil {
+		log.Printf("load Endfield graphics: %v", graphicsErr)
+		state = app.DefaultEndfieldGraphicsState()
+		state.WineDebug = resolved.WineDebug
+		d.activeGraphics = prefs.Games.EndfieldGraphics.Clone()
+	} else {
+		d.activeGraphics = resolved.Persisted()
+	}
+	d.graphicsLoaded = true
+	d.screen.SetEndfieldGraphics(state, false, graphicsErr)
 	d.setDirectory(prefs.Downloads.Directory)
 }
 
@@ -261,7 +292,7 @@ func (d *downloads) restoreAccentColor(initial *accentSave, hex string) {
 // Only explicitly choosing a directory recovers unreadable settings. Preserve
 // the latest UI choice even if its earlier save failed on the damaged file.
 // Future-version configs are never overwritten.
-func (d *downloads) saveDirectory(directory string) (*channelSave, error) {
+func (d *downloads) saveDirectory(directory string) (*directorySave, error) {
 	if directory != "" {
 		validated, err := settings.ValidateDirectory(directory)
 		if err != nil {
@@ -271,30 +302,88 @@ func (d *downloads) saveDirectory(directory string) (*channelSave, error) {
 	}
 	d.saving.Lock()
 	defer d.saving.Unlock()
-	var request *channelSave
-	err := d.store.UpdateOrRecover(func(prefs *settings.Settings, _ error) error {
+	saved := &directorySave{}
+	err := d.store.UpdateOrRecover(func(prefs *settings.Settings, loadErr error) error {
+		saved.recovered = loadErr != nil
 		prefs.Downloads.Directory = directory
-		request = d.channel.Load()
-		if request != nil {
-			prefs.Games.ArknightsChannel = request.game
+		saved.channel = d.channel.Load()
+		if saved.channel != nil {
+			prefs.Games.ArknightsChannel = saved.channel.game
 		}
 		if accentReq := d.accent.Load(); accentReq != nil {
 			prefs.Appearance.AccentColor = accentReq.hex
+		}
+		saved.graphics = d.graphics.Load()
+		if saved.graphics != nil {
+			prefs.Games.EndfieldGraphics = saved.graphics.graphics.Persisted()
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if request != nil {
-		// This write also saved the channel. Retire its earlier result, which
-		// may still be queued for delivery to the UI after directory recovery.
-		saved := &channelSave{game: request.game}
-		if d.channel.CompareAndSwap(request, saved) {
-			return saved, nil
+	// Retire earlier save results still queued for delivery to the UI.
+	if req := saved.channel; req != nil {
+		saved.channel = new(*req)
+		d.channel.CompareAndSwap(req, saved.channel)
+	}
+	if req := saved.graphics; req != nil {
+		saved.graphics = new(*req)
+		d.graphics.CompareAndSwap(req, saved.graphics)
+	}
+	return saved, nil
+}
+
+func (d *downloads) directorySaved(saved *directorySave) {
+	if saved.channel != nil {
+		d.channelSaved(saved.channel, nil)
+	}
+	if saved.graphics != nil {
+		d.graphicsSaved(saved.graphics, nil)
+	} else if saved.recovered && d.graphics.Load() == nil {
+		d.activeGraphics = settings.DefaultEndfieldGraphics().Persisted()
+		d.graphicsLoaded = true
+		d.screen.SetEndfieldGraphics(app.DefaultEndfieldGraphicsState(), false, nil)
+	}
+}
+
+func (d *downloads) stageGraphics(state app.EndfieldGraphicsState) *graphicsSave {
+	req := &graphicsSave{graphics: settings.ResolvedEndfieldGraphics(state)}
+	d.activeGraphics = req.graphics.Persisted()
+	d.graphicsLoaded = true
+	d.graphics.Store(req)
+	d.screen.SetEndfieldGraphicsSaveError(nil)
+	return req
+}
+
+func (d *downloads) changeEndfieldGraphics(state app.EndfieldGraphicsState) {
+	req := d.stageGraphics(state)
+	go func() {
+		err := d.saveGraphics(req)
+		d.update(func() { d.graphicsSaved(req, err) })
+	}()
+}
+
+func (d *downloads) saveGraphics(req *graphicsSave) error {
+	d.saving.Lock()
+	defer d.saving.Unlock()
+	if d.graphics.Load() != req {
+		return nil
+	}
+	return d.store.UpdateEndfieldGraphics(req.graphics)
+}
+
+func (d *downloads) graphicsSaved(req *graphicsSave, err error) {
+	if d.graphics.Load() != req {
+		return
+	}
+	if err != nil {
+		log.Printf("save Endfield graphics: %v", err)
+		if formatted, ok := formatUnsupportedVersionError(err); ok {
+			err = formatted
 		}
 	}
-	return nil, nil
+	d.screen.SetEndfieldGraphicsSaveError(err)
 }
 
 func (d *downloads) saveChannel(request *channelSave) error {

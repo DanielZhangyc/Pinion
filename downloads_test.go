@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -92,7 +93,7 @@ func TestDirectoryRecoveryKeepsLatestChannel(t *testing.T) {
 	if err != nil || prefs != want {
 		t.Fatalf("recovered preferences = %+v, %v; want %+v", prefs, err, want)
 	}
-	d.channelSaved(saved, nil)
+	d.directorySaved(saved)
 	d.channelSaved(request, errors.New("late result from the earlier save"))
 	view.Frame()
 	if view.HasText(warning) {
@@ -200,6 +201,12 @@ func TestFutureVersionRefusedBySaveDirectoryAndStartupLoad(t *testing.T) {
 	// saveDirectory must refuse to overwrite future-version settings even when pending selections exist.
 	d.channel.Store(&channelSave{game: settings.ArknightsChannelBilibili})
 	d.accent.Store(&accentSave{hex: "#1f7a5a"})
+	req := d.stageGraphics(app.DefaultEndfieldGraphicsState())
+	graphicsErr := d.saveGraphics(req)
+	if !errors.Is(graphicsErr, settings.ErrUnsupportedVersion) {
+		t.Fatalf("saveGraphics: %v", graphicsErr)
+	}
+	d.graphicsSaved(req, graphicsErr)
 	saved, saveErr := d.saveDirectory(t.TempDir())
 	if saved != nil || !errors.Is(saveErr, settings.ErrUnsupportedVersion) {
 		t.Fatalf("saveDirectory() = %v, %v; want nil, ErrUnsupportedVersion", saved, saveErr)
@@ -226,6 +233,160 @@ func TestFutureVersionRefusedBySaveDirectoryAndStartupLoad(t *testing.T) {
 	}
 }
 
+func TestGraphicsSaveLatestOffline(t *testing.T) {
+	d := &downloads{screen: app.New(), store: settings.New(filepath.Join(t.TempDir(), "settings.json"))}
+	want := settings.Default()
+	want.Downloads.Directory = filepath.Join(t.TempDir(), "offline", "Games")
+	want.Appearance.AccentColor = "#1f7a5a"
+	want.Games.ArknightsChannel = settings.ArknightsChannelBilibili
+	want.Games.Endfield = settings.GameSettings{LaunchMode: settings.LaunchModeAutomation, ScriptingResolution: "1920x1080"}
+	want.Automation.Dir = "/tmp/fw-501"
+	if err := d.store.Update(func(p *settings.Settings) error {
+		*p = want
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := app.DefaultEndfieldGraphicsState()
+	old := d.stageGraphics(state)
+	state.Backend, state.FrameCap, state.RetinaMode = "vulkan", 0, false
+	latest := d.stageGraphics(state)
+	for _, req := range []*graphicsSave{latest, old} {
+		if err := d.saveGraphics(req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want.Games.EndfieldGraphics = settings.ResolvedEndfieldGraphics(state).Persisted()
+	if got, err := d.store.Load(); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("offline save = %+v, %v, want %+v", got, err, want)
+	}
+}
+
+func TestGraphicsInvalidEnumRepair(t *testing.T) {
+	d := &downloads{screen: app.New(), store: settings.New(filepath.Join(t.TempDir(), "settings.json")), jobs: make(map[string]*downloadJob)}
+	if err := d.store.Update(func(p *settings.Settings) error {
+		p.Games.EndfieldGraphics = &settings.EndfieldGraphics{Backend: "bad", FrameCap: new(60), WineDebug: true}
+		p.Games.ArknightsChannel = settings.ArknightsChannelBilibili
+		p.Appearance.AccentColor = "#1f7a5a"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prefs, err := d.loadSettings()
+	d.applyLoadedSettings(nil, nil, prefs, err)
+	want := app.DefaultEndfieldGraphicsState()
+	want.WineDebug = true
+	if err != nil || d.screen.EndfieldGraphics() != want || d.screen.AccentColor() != "#1f7a5a" {
+		t.Fatalf("restore: %+v, %v", d.screen.EndfieldGraphics(), err)
+	}
+	*prefs.Games.EndfieldGraphics.FrameCap = 120
+	snapshot, ok := d.graphicsSnapshot()
+	if !ok || snapshot.Backend != "bad" || *snapshot.FrameCap != 60 {
+		t.Fatalf("invalid snapshot not isolated: %+v", snapshot)
+	}
+	v := ui.NewTester(d.screen.View, 1080, 700)
+	if err := v.Click("明日方舟"); err != nil || d.screen.SelectedGame() != settings.ArknightsChannelBilibili {
+		t.Fatalf("restore channel: %s, %v", d.screen.SelectedGame(), err)
+	}
+	d.channel.Store(&channelSave{game: settings.ArknightsChannelOfficial})
+	d.accent.Store(&accentSave{hex: "#c93b47"})
+	if err := d.saveChannel(d.channel.Load()); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.saveAccentColor(d.accent.Load()); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	saved, err := d.saveDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.directorySaved(saved)
+	got, err := d.store.Load()
+	if err != nil || got.Downloads.Directory != dir || got.Games.ArknightsChannel != settings.ArknightsChannelOfficial || got.Appearance.AccentColor != "#c93b47" || !reflect.DeepEqual(got.Games.EndfieldGraphics, snapshot) {
+		t.Fatalf("unrelated save: %+v, %v", got, err)
+	}
+	d.screen.OnChangeEndfieldGraphics(func(state app.EndfieldGraphicsState) { d.stageGraphics(state) })
+	v = ui.NewTester(d.screen.View, 1080, 700)
+	for _, label := range []string{"明日方舟：终末地", "更多选项", "图形与性能", "恢复推荐默认"} {
+		if err := v.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d.graphics.Load() == nil {
+		t.Fatal("invalid settings did not enable repair")
+	}
+	if err := d.saveGraphics(d.graphics.Load()); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.store.Load()
+	if err != nil || !reflect.DeepEqual(got.Games.EndfieldGraphics, settings.ResolvedEndfieldGraphics(want).Persisted()) {
+		t.Fatalf("repair: %+v, %v", got.Games.EndfieldGraphics, err)
+	}
+}
+
+func TestGraphicsDirectoryRecovery(t *testing.T) {
+	for _, edited := range []bool{false, true} {
+		t.Run(fmt.Sprintf("edited=%t", edited), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			d := &downloads{screen: app.New(), store: settings.New(path)}
+			prefs, err := d.loadSettings()
+			d.applyLoadedSettings(nil, nil, prefs, err)
+			v := ui.NewTester(d.screen.View, 1080, 700)
+			if !v.HasText("图形设置无效") {
+				t.Fatal("missing corrupt settings warning")
+			}
+			want := settings.DefaultEndfieldGraphics()
+			var req *graphicsSave
+			if edited {
+				d.screen.OnChangeEndfieldGraphics(func(state app.EndfieldGraphicsState) { req = d.stageGraphics(state) })
+				for _, label := range []string{"更多选项", "图形与性能", "Vulkan"} {
+					if err := v.Click(label); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want.Backend = "vulkan"
+				if req == nil {
+					t.Fatal("missing graphics selection")
+				}
+				err = d.saveGraphics(req)
+				if err == nil {
+					t.Fatal("graphics edit overwrote corrupt JSON")
+				}
+				d.graphicsSaved(req, err)
+				v.Frame()
+				if !v.HasText("图形设置未保存") {
+					t.Fatal("missing graphics save warning")
+				}
+			}
+			saved, saveErr := d.saveDirectory(t.TempDir())
+			if saveErr != nil {
+				t.Fatal(saveErr)
+			}
+			d.directorySaved(saved)
+			if edited {
+				d.graphicsSaved(req, err)
+			}
+			v = ui.NewTester(d.screen.View, 1080, 700)
+			if v.HasText("图形设置无效") || v.HasText("图形设置未保存") {
+				t.Fatal("stale warning after recovery")
+			}
+			snapshot, ok := d.graphicsSnapshot()
+			if !ok || !reflect.DeepEqual(snapshot, want.Persisted()) || d.screen.EndfieldGraphics() != app.EndfieldGraphicsState(want) {
+				t.Fatalf("recovery snapshot %+v", snapshot)
+			}
+			prefs, err = d.store.Load()
+			resolved, resolveErr := prefs.Games.EndfieldGraphics.Resolve()
+			if err != nil || resolveErr != nil || resolved != want {
+				t.Fatalf("recovered graphics %+v, %v, %v", resolved, err, resolveErr)
+			}
+		})
+	}
+}
+
 func TestSharedStoreConcurrentDownloadsAndLaunches(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	store := settings.New(path)
@@ -247,8 +408,22 @@ func TestSharedStoreConcurrentDownloadsAndLaunches(t *testing.T) {
 
 	targetDir := t.TempDir()
 	const iterations = 20
-	errCh := make(chan error, 5*iterations)
+	errCh := make(chan error, 6*iterations)
 	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			state := settings.DefaultEndfieldGraphics()
+			state.MetalHUD = i%2 != 0
+			req := &graphicsSave{graphics: state}
+			d.graphics.Store(req)
+			if err := d.saveGraphics(req); err != nil {
+				errCh <- fmt.Errorf("saveGraphics: %w", err)
+			}
+		}
+	}()
 
 	wg.Add(1)
 	go func() {
@@ -339,7 +514,10 @@ func TestSharedStoreConcurrentDownloadsAndLaunches(t *testing.T) {
 		},
 		Automation: settings.AutomationSettings{Dir: "/tmp/fw-501"},
 	}
-	if got != want {
+	graphics := settings.DefaultEndfieldGraphics()
+	graphics.MetalHUD = true
+	want.Games.EndfieldGraphics = graphics.Persisted()
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("concurrent shared-store settings =\n%+v\nwant:\n%+v", got, want)
 	}
 }

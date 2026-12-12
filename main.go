@@ -55,14 +55,15 @@ func main() {
 				log.Printf("settings unknown top-level fields: %v", res.UnknownFields)
 			}
 		}
-		if err := startDownloads(window, screen, store); err != nil {
+		downloadCtrl, err := startDownloads(window, screen, store)
+		if err != nil {
 			log.Fatal(err)
 		}
 		backgrounds, err := startBackgrounds(window, screen)
 		if err != nil {
 			log.Fatal(err)
 		}
-		launchCtrl, err := startLaunches(window, screen, store, backgrounds.observeGames)
+		launchCtrl, err := startLaunches(window, screen, store, backgrounds.observeGames, downloadCtrl.graphicsSnapshot)
 		if err != nil {
 			log.Fatal(err)
 		}
