@@ -45,6 +45,81 @@ func TestResolveUnityCLIArgsAndValidation(t *testing.T) {
 	}
 }
 
+func TestEndfieldScriptingGraphicsArgs(t *testing.T) {
+	for _, tc := range []struct{ backend, argument string }{{"dxmt", "-force-d3d11"}, {"vulkan", "-force-vulkan"}} {
+		prefs := settings.Default()
+		prefs.Games.Endfield = settings.GameSettings{LaunchMode: settings.LaunchModeAutomation, ScriptingResolution: "1920x1080"}
+		prefs.Games.EndfieldGraphics = &settings.EndfieldGraphics{Backend: tc.backend}
+		opts, err := OptionsFromSettings(prefs, download.Endfield)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, _, err := resolveLaunchConfig(download.Endfield, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		screen, err := ResolveUnityCLIArgs(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const parent = `C:\Games.exe`
+		args, err := endfieldBootstrapArgs(parent, p.argument, screen)
+		want := []string{parent, endfieldWindowsExecutable, endfieldWindowsDirectory, tc.argument,
+			"-screen-fullscreen", "0", "-screen-width", "1920", "-screen-height", "1080"}
+		if err != nil || !reflect.DeepEqual(args, want) {
+			t.Fatalf("%s bootstrap args = %v, %v; want %v", tc.backend, args, err, want)
+		}
+	}
+}
+
+func TestScreenmanagerPreservesDisabledRetina(t *testing.T) {
+	for _, scenario := range []string{"exit", "pending snapshot from earlier launch"} {
+		t.Run(scenario, func(t *testing.T) {
+			prefix := t.TempDir()
+			path := filepath.Join(prefix, "user.reg")
+			initial := `WINE REGISTRY Version 2
+
+[Software\\Wine\\Mac Driver] 1700000100
+"RetinaMode"="n"
+
+[Software\\HyperGryph\\Endfield] 1700000200
+"Screenmanager Resolution Width_h182942802"=dword:00000780
+`
+			if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+				t.Fatal(err)
+			}
+			check := func(width uint32) {
+				t.Helper()
+				reg, err := loadWineRegistryFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mac := reg.getSection(`Software\Wine\Mac Driver`, false)
+				if mac == nil || mac.values["RetinaMode"] == nil || mac.values["RetinaMode"].rawLine != `"RetinaMode"="n"` {
+					t.Fatalf("RetinaMode changed: %+v", mac)
+				}
+				if got := reg.getSection(EndfieldRegistryKey, false).values[defaultWidthKey].dword; got != width {
+					t.Fatalf("width = %d, want %d", got, width)
+				}
+			}
+			if _, err := PrepareScriptingScreenmanager(prefix, EndfieldRegistryKey, "1280x720"); err != nil {
+				t.Fatal(err)
+			}
+			check(1280)
+			if scenario != "exit" {
+				if _, err := PrepareScriptingScreenmanager(prefix, EndfieldRegistryKey, "2560x1440"); err != nil {
+					t.Fatal(err)
+				}
+				check(2560)
+			}
+			if restored, err := RestorePendingScreenmanager(prefix); err != nil || !restored {
+				t.Fatalf("restore = %t, %v", restored, err)
+			}
+			check(1920)
+		})
+	}
+}
+
 func TestResolveAutomationEnvPerGameScoping(t *testing.T) {
 	shortParent, err := os.MkdirTemp("/tmp", "fw_l_")
 	if err != nil {

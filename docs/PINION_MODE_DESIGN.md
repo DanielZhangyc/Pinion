@@ -2,7 +2,7 @@
 
 ## 1. Overview & Design Goals
 
-Pinion manages two independent Unity PC titles on Apple Silicon macOS via FineWine: **Arknights** (`Arknights.exe`, DXMT / D3D11) and **Arknights: Endfield** (`Endfield.exe`, Vulkan / MoltenVK).
+Pinion runs **Arknights** (`Arknights.exe`) and **Arknights: Endfield** (`Endfield.exe`) on Apple Silicon macOS via FineWine. Both games default to D3D11 via DXMT. Endfield also supports Vulkan via MoltenVK.
 
 MAA and MAAEnd require a **16:9 windowed client area** (≥ 1280×720 with exact `round(720 * w / h) == 1280` scaled-width parity) and an active FineWine `winemac.drv` Unix Domain Socket IPC hook (`0013-macdrv-automation-ipc.patch`, shipped in `finewine-26.3-1.2.5-r5`). However, MacBook Pro displays are 16:10 (e.g. `2560×1600`, `3024×1964`), and normal gameplay should retain native fullscreen / high-DPI resolution without any automation IPC surface active.
 
@@ -12,7 +12,7 @@ This design separates **Normal Play (`正常游玩`)** from **Automation/Scripti
 2. **Detached process lifetime preserved**: Pinion remains a non-resident launcher. Closing Pinion never terminates a running game, and no resident proxy process is introduced.
 3. **Zero IPC exposure in Normal Play**: Normal Play uses `Runtime/current` and explicitly strips any inherited `FINEWINE_AUTOMATION_DIR` / `FINEWINE_AUTOMATION_EXES` environment variables so `winemac.drv` remains completely dormant (no socket, no background IPC thread, no focus/cursor virtualization).
 4. **Non-destructive windowing**: Scripting Mode launches in a validated 16:9 window without permanently clobbering the user's Normal Play resolution or fullscreen preference — even if Pinion is closed while the game is still running.
-5. **RetinaMode untouched**: `HKCU\Software\Wine\Mac Driver\RetinaMode` (`y`, prefix schema 2) is never disabled. `libfinewine_bridge` reads `retina_on` and `backing_scale` from `winemac.drv` and maps coordinates transparently.
+5. **RetinaMode is independent of launch mode.** In Normal Play and MAA Scripting Mode, `Runtime.Prepare` applies the user's Endfield setting to `HKCU\Software\Wine\Mac Driver\RetinaMode` (`y` by default, `n` when disabled). Both Arknights channels use `y`. Neither `PrepareScriptingScreenmanager` nor `RestorePendingScreenmanager` modifies this value, even when recovering an earlier session's snapshot.
 
 ---
 
@@ -24,9 +24,9 @@ This design separates **Normal Play (`正常游玩`)** from **Automation/Scripti
 | **FineWine Runtime** | `Runtime/current` (e.g. `r4` or latest activated) | IPC-capable runtime (`finewine-26.3-1.2.5-r5` discovery; rejects pre-IPC runtimes) |
 | **`FINEWINE_AUTOMATION_DIR`** | Explicitly stripped/unset from child environment | Ensured `0700`, owned, non-symlink, `len(dir) + 25 < 104` (default `/tmp/fw-<uid>`) |
 | **`FINEWINE_AUTOMATION_EXES`** | Explicitly stripped/unset from child environment | Per-game allowlist: `Arknights.exe` or `Endfield.exe` |
-| **Unity CLI Flags** | None added (`-force-d3d11` / Endfield defaults only) | `-screen-fullscreen 0 -screen-width <W> -screen-height <H>` |
+| **Unity CLI Flags** | `-force-d3d11` by default, optionally `-force-vulkan` for Endfield | Same graphics flag followed by `-screen-fullscreen 0 -screen-width <W> -screen-height <H>` |
 | **`user.reg` `Screenmanager*`** | Untouched (auto-restores pending snapshot if present) | Atomic snapshot → 16:9 windowed override → atomic restore on exit / next Normal launch |
-| **`Mac Driver\RetinaMode`** | Preserved (`y`) | Preserved (`y`) |
+| **`Mac Driver\RetinaMode`** | Arknights `y`, Endfield `y` (default) or `n` | Same as Normal Play |
 | **Launcher Close Behavior** | Game keeps running detached | Game keeps running detached; snapshot persists for recovery |
 
 ---
@@ -39,11 +39,10 @@ Three approaches were evaluated for Wine + Unity windowing:
    - Wraps the game inside a Wine explorer desktop window, breaking native Retina backing scale, Metal swapchain sizing, and window-chrome geometry expected by `ScreenCaptureKit` + `winemac.drv`.
 2. **Unity CLI flags alone (`-screen-fullscreen 0 -screen-width W -screen-height H`) — Insufficient alone**:
    - Unity PlayerPrefs on Windows persists the active window dimensions back to `HKCU\Software\HyperGryph\<Game>\Screenmanager*` when the game exits. Passing CLI flags alone would still permanently overwrite the user's Normal Play 16:10 fullscreen resolution after a scripting session.
-   - Additionally, Endfield launches via `tools/endfield-bootstrap/main.c` (`gryph-endfield-bootstrap.exe`), which previously hardcoded `Endfield.exe -launcher_lang=zh-cn -force-vulkan -launcher_sub_channel=1` without forwarding screen flags.
 3. **Dual-Layer Per-Launch Override + Atomic `user.reg` Snapshot/Restore — Adopted**:
    - **CLI Layer**:
      - Arknights receives `-screen-fullscreen 0 -screen-width <W> -screen-height <H>` directly alongside `-force-d3d11`.
-     - `tools/endfield-bootstrap/main.c` (`bootstrapVersion = "2"`) preserves the exact base command `-launcher_lang=zh-cn -force-vulkan -launcher_sub_channel=1` and safely appends strictly whitelisted optional Unity screen flags (`-screen-fullscreen`, `-screen-width`, `-screen-height`, `-popupwindow`, and decimal integers) when provided in Scripting Mode.
+     - Endfield uses `endfield-bootstrap` v3 (`tools/endfield-bootstrap/main.c`). After the parent executable, game executable and working directory, the fourth argument (`argv[4]`) must be `-force-d3d11` or `-force-vulkan`. Optional Unity `-screen-*` arguments for Scripting Mode start at `argv[5]`.
    - **Registry Layer (`internal/launch/screenmanager.go`)**:
      - Operates on `<prefix>/user.reg` only while the prefix is idle (verified via launch lock + `wineserver` POSIX lock check).
      - Strict **UTF-8 LF (no BOM)** parser/serializer: rejects UTF-8/UTF-16 BOM or invalid headers (`WINE REGISTRY Version 2`), and preserves all unrelated sections, timestamps, `#meta` lines, comments, and multiline `hex:` values byte-for-byte.
@@ -82,6 +81,12 @@ Three approaches were evaluated for Wine + Unity windowing:
     "endfield": {
       "launch_mode": "normal",
       "scripting_resolution": "1920x1080"
+    },
+    "endfield_graphics": {
+      "backend": "dxmt",
+      "frame_cap": 120,
+      "metalfx": "off",
+      "retina_mode": true
     }
   },
   "automation": {
@@ -107,6 +112,7 @@ Three approaches were evaluated for Wine + Unity windowing:
 
 ### Validation Rules (Fail-Fast Before Touching Runtime or Registry)
 
+- **`games.endfield_graphics`** applies to both Endfield modes. Invalid graphics values block Endfield launch only. DXMT supports frame caps of `0` (unlimited), `60` or `120` and MetalFX modes `off`, `spatial` or `nvext`. Vulkan ignores these DXMT options. The `Options` line in `wine.log` records the effective values for each launch.
 - **`games.arknights_channel`**: Must be `""`, `"arknights"`, or `"arknights-bilibili"` (coerced to `""` only during `v0 -> v1` migration; strictly rejected in `v1` and `v2`).
 - **`launch_mode`**: Must be `""` (defaults to `"normal"`), `"normal"`, or `"automation"`. Invalid values return explicit validation errors rather than silently enabling automation.
 - **`scripting_resolution`**: Supported presets: `1280x720` (default), `1920x1080`, `2560x1440` (or any custom `<W>x<H>` satisfying `W >= 1280`, `H >= 720`, `W > H`, `|W/H - 16/9| / (16/9) <= 0.02`, AND exact scaled-width parity `round(720 * W / H) == 1280`). Non-16:9 (`1600x1000`, `800x600`), portrait (`720x1280`), sub-720p, and drift resolutions (`1360x768`, where `round(720*1360/768) == 1275 != 1280`) are rejected before modifying `user.reg` or generating CLI args.
@@ -120,7 +126,7 @@ Three approaches were evaluated for Wine + Unity windowing:
 
 ## 5. Runtime Discovery & Environment Isolation (`internal/wine`)
 
-- **Environment Scrubbing**: `Runtime.environment(prefix)` strips any variable starting with `FINEWINE_AUTOMATION_` from `os.Environ()` alongside `WINE`, `CX_`, `DYLD_`, etc. Normal Play launches via `Runtime.Command(...)` with zero extra env vars, guaranteeing `FINEWINE_AUTOMATION_DIR` and `FINEWINE_AUTOMATION_EXES` are never present.
+- **Environment isolation.** `Runtime.environment(prefix, opts)` removes inherited `FINEWINE_`, `WINE`, `CX_`, `DYLD_`, `DXMT_` and related overrides before applying graphics options. Only Scripting Mode adds `FINEWINE_AUTOMATION_DIR` and `FINEWINE_AUTOMATION_EXES` via `Runtime.CommandWithEnv`.
 - **IPC Runtime Discovery (`wine.DiscoverAutomation`)**:
   1. If `PINION_AUTOMATION_RUNTIME` is set, opens that absolute path via `wine.Open` (full manifest + SHA-256 verification) and verifies `lib/wine/x86_64-unix/winemac.so` contains both `FINEWINE_AUTOMATION_DIR` and `FINEWINE_AUTOMATION_EXES`.
   2. Otherwise checks `<Data>/Runtime/current` first; if valid and IPC-capable, uses it directly.

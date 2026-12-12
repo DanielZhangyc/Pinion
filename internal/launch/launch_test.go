@@ -7,13 +7,122 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"pinion/internal/download"
 	"pinion/internal/gamewatch"
 	"pinion/internal/paths"
+	"pinion/internal/settings"
+	"pinion/internal/wine"
 )
+
+func TestEndfieldLaunchGraphics(t *testing.T) {
+	for _, tc := range []struct {
+		input     *settings.EndfieldGraphics
+		want      wine.LaunchOptions
+		graphics  string
+		argument  string
+		logOption string
+	}{
+		{
+			nil,
+			wine.LaunchOptions{Backend: "dxmt", FrameCap: 120, MetalFX: "off", RetinaMode: new(true)},
+			"DXMT / D3D11", "-force-d3d11",
+			"backend=dxmt arg=-force-d3d11 frame_cap=120 metalfx=off retina=y metal_hud=false winedebug=-all",
+		},
+		{
+			&settings.EndfieldGraphics{FrameCap: new(0), MetalFX: "spatial", RetinaMode: new(false), MetalHUD: true, WineDebug: true},
+			wine.LaunchOptions{Backend: "dxmt", FrameCap: 0, MetalFX: "spatial", RetinaMode: new(false), MetalHUD: true, WineDebug: true},
+			"DXMT / D3D11", "-force-d3d11",
+			"backend=dxmt arg=-force-d3d11 frame_cap=0 metalfx=spatial retina=n metal_hud=true winedebug=err+all,fixme-all",
+		},
+		{
+			&settings.EndfieldGraphics{Backend: "dxmt", FrameCap: new(60), MetalFX: "nvext"},
+			wine.LaunchOptions{Backend: "dxmt", FrameCap: 60, MetalFX: "nvext", RetinaMode: new(true)},
+			"DXMT / D3D11", "-force-d3d11",
+			"backend=dxmt arg=-force-d3d11 frame_cap=60 metalfx=nvext retina=y metal_hud=false winedebug=-all",
+		},
+		{
+			&settings.EndfieldGraphics{Backend: "vulkan", FrameCap: new(120), MetalFX: "spatial", RetinaMode: new(false)},
+			wine.LaunchOptions{Backend: "vulkan", FrameCap: 120, MetalFX: "spatial", RetinaMode: new(false)},
+			"Vulkan", "-force-vulkan",
+			"backend=vulkan arg=-force-vulkan frame_cap=0 metalfx=off retina=n metal_hud=false winedebug=-all",
+		},
+	} {
+		for _, mode := range []settings.LaunchMode{settings.LaunchModeNormal, settings.LaunchModeAutomation} {
+			prefs := settings.Default()
+			prefs.Games.Endfield.LaunchMode = mode
+			prefs.Games.EndfieldGraphics = tc.input
+			opts, err := OptionsFromSettings(prefs, download.Endfield)
+			if err != nil || opts.Mode != mode {
+				t.Fatalf("OptionsFromSettings = %+v, %v", opts, err)
+			}
+			p, got, err := resolveLaunchConfig(download.Endfield, opts)
+			if err != nil || p.backend != tc.want.Backend || p.graphics != tc.graphics || p.argument != tc.argument || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("%s profile %+v, wine options %+v, %v; want %+v", mode, p, got, err, tc.want)
+			}
+			header := formatLaunchHeader(mode, wine.Runtime{Root: "/runtime"}, "/prefix", p.executable, "1.0", p, got)
+			if !strings.Contains(header, "\nMode: "+string(mode)+"\n") || !strings.HasSuffix(header, "\nGraphics: "+tc.graphics+"\nOptions: "+tc.logOption+"\n") {
+				t.Fatalf("unexpected launch header:\n%s", header)
+			}
+		}
+	}
+}
+
+func TestOptionsFromSettingsFreezesEndfieldGraphics(t *testing.T) {
+	prefs := settings.Default()
+	g := settings.DefaultEndfieldGraphics().Persisted()
+	prefs.Games.EndfieldGraphics = g
+	opts, err := OptionsFromSettings(prefs, download.Endfield)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Backend, *g.FrameCap, *g.RetinaMode = "vulkan", 0, false
+	if !reflect.DeepEqual(opts.EndfieldGraphics, settings.DefaultEndfieldGraphics().Persisted()) {
+		t.Fatalf("later edits changed launch options: %+v", opts.EndfieldGraphics)
+	}
+}
+
+func TestInvalidGraphicsOnlyBlockEndfield(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(paths.DataRootEnvironment, root)
+	for _, bad := range []*settings.EndfieldGraphics{{Backend: "opengl"}, {FrameCap: new(90)}, {MetalFX: "dlss"}} {
+		prefs := settings.Default()
+		prefs.Games.EndfieldGraphics = bad
+		for _, mode := range []settings.LaunchMode{settings.LaunchModeNormal, settings.LaunchModeAutomation} {
+			direct := Options{Mode: mode, EndfieldGraphics: bad}
+			prefs.Games.Endfield.LaunchMode = mode
+			if _, err := OptionsFromSettings(prefs, download.Endfield); err == nil {
+				t.Fatalf("OptionsFromSettings accepted %+v", bad)
+			}
+			if _, _, err := resolveLaunchConfig(download.Endfield, direct); err == nil {
+				t.Fatalf("resolveLaunchConfig accepted %+v", bad)
+			}
+			if _, err := StartWithOptions(t.Context(), download.Endfield, "", direct, nil); err == nil || !strings.Contains(err.Error(), "endfield_graphics") {
+				t.Fatalf("StartWithOptions with %+v: %v", bad, err)
+			}
+			for _, game := range []download.GameID{download.Arknights, download.ArknightsBilibili} {
+				if err := prefs.SetGame(string(game), settings.GameSettings{LaunchMode: mode}); err != nil {
+					t.Fatal(err)
+				}
+				opts, err := OptionsFromSettings(prefs, game)
+				if err != nil || opts.Mode != mode || opts.EndfieldGraphics != nil {
+					t.Fatalf("%s settings leaked Endfield graphics: %+v, %v", game, opts, err)
+				}
+				p, got, err := resolveLaunchConfig(game, direct)
+				want := wine.LaunchOptions{Backend: "dxmt", RetinaMode: new(true), WineDebug: true}
+				if err != nil || p.backend != "dxmt" || p.graphics != "DXMT / D3D11" || p.argument != "-force-d3d11" || !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s %s profile %+v, options %+v, %v", game, mode, p, got, err)
+				}
+			}
+		}
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("invalid launch touched data directory: %v, %v", entries, err)
+	}
+}
 
 func TestLaunchLockAcrossProcesses(t *testing.T) {
 	root := t.TempDir()

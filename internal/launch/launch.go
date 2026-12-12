@@ -25,6 +25,7 @@ type Options struct {
 	Mode                settings.LaunchMode
 	ScriptingResolution string
 	AutomationDir       string
+	EndfieldGraphics    *settings.EndfieldGraphics
 }
 
 type Session struct {
@@ -57,7 +58,7 @@ func profile(game download.GameID) (gameProfile, error) {
 		// A separate prefix keeps Bilibili account data apart from the official client.
 		return gameProfile{game, "明日方舟（B 服）", "Arknights.exe", "ArknightsBilibili", "dxmt", "DXMT / D3D11", "-force-d3d11", ArknightsRegistryKey}, nil
 	case download.Endfield:
-		return gameProfile{game, "明日方舟：终末地", "Endfield.exe", "Endfield", "vulkan", "Vulkan", "-force-vulkan", EndfieldRegistryKey}, nil
+		return gameProfile{game, "明日方舟：终末地", "Endfield.exe", "Endfield", "dxmt", "DXMT / D3D11", "-force-d3d11", EndfieldRegistryKey}, nil
 	default:
 		return gameProfile{}, fmt.Errorf("不支持启动的游戏：%q", game)
 	}
@@ -73,11 +74,50 @@ func OptionsFromSettings(prefs settings.Settings, game download.GameID) (Options
 	if err != nil {
 		return Options{}, err
 	}
-	return Options{
+	opts := Options{
 		Mode:                mode,
 		ScriptingResolution: res,
 		AutomationDir:       prefs.EffectiveAutomationDir(),
-	}, nil
+	}
+	if game == download.Endfield {
+		opts.EndfieldGraphics = prefs.Games.EndfieldGraphics.Clone()
+		if _, err := opts.EndfieldGraphics.Resolve(); err != nil {
+			return Options{}, err
+		}
+	}
+	return opts, nil
+}
+
+func resolveLaunchConfig(game download.GameID, opts Options) (gameProfile, wine.LaunchOptions, error) {
+	p, err := profile(game)
+	if err != nil {
+		return gameProfile{}, wine.LaunchOptions{}, err
+	}
+	if game != download.Endfield {
+		return p, wine.LaunchOptions{Backend: p.backend, RetinaMode: new(true), WineDebug: true}, nil
+	}
+	graphics, err := opts.EndfieldGraphics.Resolve()
+	if err != nil {
+		return gameProfile{}, wine.LaunchOptions{}, err
+	}
+	p.backend = graphics.Backend
+	if p.backend == settings.EndfieldBackendVulkan {
+		p.graphics, p.argument = "Vulkan", "-force-vulkan"
+	}
+	wineOpts := wine.LaunchOptions{
+		Backend:    graphics.Backend,
+		FrameCap:   graphics.FrameCap,
+		MetalFX:    graphics.MetalFX,
+		RetinaMode: &graphics.RetinaMode,
+		MetalHUD:   graphics.MetalHUD,
+		WineDebug:  graphics.WineDebug,
+	}
+	return p, wineOpts, wineOpts.Validate()
+}
+
+func formatLaunchHeader(mode settings.LaunchMode, rt wine.Runtime, prefix, executable, version string, p gameProfile, wineOpts wine.LaunchOptions) string {
+	return fmt.Sprintf("Started: %s\nMode: %s\nRuntime: %s (%s)\nPrefix: %s\nGame: %s\nVersion: %s\nGraphics: %s\nOptions: %s\n",
+		time.Now().Format(time.RFC3339), mode, rt.Root, rt.ID(), prefix, executable, version, p.graphics, wineOpts.LogSummary(p.argument))
 }
 
 // ResolveUnityCLIArgs returns Unity screen CLI flags for Automation/Scripting
@@ -142,6 +182,8 @@ func StartArknights(ctx context.Context, downloadRoot string, logReady func(stri
 	return Start(ctx, download.Arknights, downloadRoot, logReady)
 }
 
+// StartEndfield uses Normal Play and recommended DXMT defaults. To honor saved
+// preferences, pass the result of OptionsFromSettings to StartWithOptions.
 func StartEndfield(ctx context.Context, downloadRoot string, logReady func(string)) (*Session, error) {
 	return Start(ctx, download.Endfield, downloadRoot, logReady)
 }
@@ -235,8 +277,8 @@ func lockIdleGame(p gameProfile, downloadRoot string) (*os.File, error) {
 	return lock, nil
 }
 
-// Start uses each game's completed installation record and private prefix in
-// Normal Play mode. Existing CrossOver bottles and game payloads are never copied or changed.
+// Start uses Normal Play and recommended DXMT defaults. To honor saved
+// preferences, pass the result of OptionsFromSettings to StartWithOptions.
 func Start(ctx context.Context, game download.GameID, downloadRoot string, logReady func(string)) (*Session, error) {
 	return StartWithOptions(ctx, game, downloadRoot, Options{Mode: settings.LaunchModeNormal}, logReady)
 }
@@ -244,7 +286,7 @@ func Start(ctx context.Context, game download.GameID, downloadRoot string, logRe
 // StartWithOptions launches a game in either Normal Play or Automation/Scripting Mode.
 // Closing the launcher never terminates the started Wine process.
 func StartWithOptions(ctx context.Context, game download.GameID, downloadRoot string, opts Options, logReady func(string)) (_ *Session, resultErr error) {
-	p, err := profile(game)
+	p, wineOpts, err := resolveLaunchConfig(game, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +374,7 @@ func StartWithOptions(ctx context.Context, game download.GameID, downloadRoot st
 		}
 	}
 	prefix := filepath.Join(root, "Prefixes", p.prefix)
-	if _, err := fmt.Fprintf(logFile, "Started: %s\nMode: %s\nRuntime: %s (%s)\nPrefix: %s\nGame: %s\nVersion: %s\nGraphics: %s\n", time.Now().Format(time.RFC3339), mode, rt.Root, rt.ID(), prefix, executable, record.Version, p.graphics); err != nil {
+	if _, err := logFile.WriteString(formatLaunchHeader(mode, rt, prefix, executable, record.Version, p, wineOpts)); err != nil {
 		return nil, err
 	}
 	if mode == settings.LaunchModeAutomation {
@@ -340,7 +382,6 @@ func StartWithOptions(ctx context.Context, game download.GameID, downloadRoot st
 			return nil, err
 		}
 	}
-	wineOpts := wine.LaunchOptions{Backend: p.backend, WineDebug: true}
 	if err := rt.Prepare(ctx, prefix, wineOpts, logFile); err != nil {
 		return nil, err
 	}
