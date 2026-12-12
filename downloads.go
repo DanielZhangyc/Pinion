@@ -257,17 +257,14 @@ func (d *downloads) applyLoadedSettings(initialChannel *channelSave, initialAcce
 	d.restoreChannel(initialChannel, prefs.Games.ArknightsChannel)
 	d.restoreAccentColor(initialAccent, prefs.Appearance.AccentColor)
 	resolved, graphicsErr := prefs.Games.EndfieldGraphics.Resolve()
-	state := app.EndfieldGraphicsState(resolved)
 	if graphicsErr != nil {
 		log.Printf("load Endfield graphics: %v", graphicsErr)
-		state = app.DefaultEndfieldGraphicsState()
-		state.WineDebug = resolved.WineDebug
 		d.activeGraphics = prefs.Games.EndfieldGraphics.Clone()
 	} else {
 		d.activeGraphics = resolved.Persisted()
 	}
 	d.graphicsLoaded = true
-	d.screen.SetEndfieldGraphics(state, false, graphicsErr)
+	d.screen.SetEndfieldGraphics(app.EndfieldGraphicsState(resolved), false, graphicsErr)
 	d.setDirectory(prefs.Downloads.Directory)
 }
 

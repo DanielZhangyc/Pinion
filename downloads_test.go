@@ -263,9 +263,17 @@ func TestGraphicsSaveLatestOffline(t *testing.T) {
 }
 
 func TestGraphicsInvalidEnumRepair(t *testing.T) {
+	for _, action := range []string{"Vulkan", "恢复推荐默认"} {
+		t.Run(action, func(t *testing.T) { checkGraphicsRepair(t, action) })
+	}
+}
+
+func checkGraphicsRepair(t *testing.T, action string) {
 	d := &downloads{screen: app.New(), store: settings.New(filepath.Join(t.TempDir(), "settings.json")), jobs: make(map[string]*downloadJob)}
 	if err := d.store.Update(func(p *settings.Settings) error {
-		p.Games.EndfieldGraphics = &settings.EndfieldGraphics{Backend: "bad", FrameCap: new(60), WineDebug: true}
+		p.Games.EndfieldGraphics = &settings.EndfieldGraphics{
+			Backend: "bad", FrameCap: new(60), MetalFX: "spatial", RetinaMode: new(false), MetalHUD: true, WineDebug: true,
+		}
 		p.Games.ArknightsChannel = settings.ArknightsChannelBilibili
 		p.Appearance.AccentColor = "#1f7a5a"
 		return nil
@@ -274,8 +282,7 @@ func TestGraphicsInvalidEnumRepair(t *testing.T) {
 	}
 	prefs, err := d.loadSettings()
 	d.applyLoadedSettings(nil, nil, prefs, err)
-	want := app.DefaultEndfieldGraphicsState()
-	want.WineDebug = true
+	want := app.EndfieldGraphicsState{Backend: "dxmt", FrameCap: 60, MetalFX: "spatial", RetinaMode: false, MetalHUD: true, WineDebug: true}
 	if err != nil || d.screen.EndfieldGraphics() != want || d.screen.AccentColor() != "#1f7a5a" {
 		t.Fatalf("restore: %+v, %v", d.screen.EndfieldGraphics(), err)
 	}
@@ -308,7 +315,7 @@ func TestGraphicsInvalidEnumRepair(t *testing.T) {
 	}
 	d.screen.OnChangeEndfieldGraphics(func(state app.EndfieldGraphicsState) { d.stageGraphics(state) })
 	v = ui.NewTester(d.screen.View, 1080, 700)
-	for _, label := range []string{"明日方舟：终末地", "更多选项", "图形与性能", "恢复推荐默认"} {
+	for _, label := range []string{"明日方舟：终末地", "更多选项", "图形与性能", action} {
 		if err := v.Click(label); err != nil {
 			t.Fatal(err)
 		}
@@ -318,6 +325,15 @@ func TestGraphicsInvalidEnumRepair(t *testing.T) {
 	}
 	if err := d.saveGraphics(d.graphics.Load()); err != nil {
 		t.Fatal(err)
+	}
+	if action == "Vulkan" {
+		want.Backend = "vulkan"
+	} else {
+		want = app.DefaultEndfieldGraphicsState()
+		want.WineDebug = true
+	}
+	if state := d.screen.EndfieldGraphics(); state != want {
+		t.Fatalf("after %s: %+v, want %+v", action, state, want)
 	}
 	got, err = d.store.Load()
 	if err != nil || !reflect.DeepEqual(got.Games.EndfieldGraphics, settings.ResolvedEndfieldGraphics(want).Persisted()) {
