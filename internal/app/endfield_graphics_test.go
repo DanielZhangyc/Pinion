@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -173,6 +174,7 @@ func TestEndfieldGraphicsErrors(t *testing.T) {
 				a := New()
 				a.SetRuntime(RuntimeState{Stage: "ready"})
 				a.SetDownload("endfield", DownloadState{Stage: stage, Updating: stage == "paused"})
+				a.SetLaunchMode("endfield", LaunchModeState{Mode: "automation"})
 				a.SetLaunch("endfield", LaunchState{Stage: "running"})
 				a.SetEndfieldGraphics(DefaultEndfieldGraphicsState(), false, errors.New("load"))
 				a.SetEndfieldGraphicsSaveError(errors.New("save"))
@@ -182,6 +184,11 @@ func TestEndfieldGraphicsErrors(t *testing.T) {
 					graphicsRect(t, v, msg)
 				}
 				openGraphics(t, v)
+				v.Advance(250 * time.Millisecond)
+				panel, card := graphicsRect(t, v, graphicsPanel), graphicsRect(t, v, "游戏启动卡片")
+				if panel.Y < space4 || panel.Y+panel.H > card.Y-space2 {
+					t.Fatalf("error panel %+v outside available area above %+v", panel, card)
+				}
 				graphicsRect(t, v, "终末地运行中，更改将在下次启动时生效")
 				for _, msg := range messages {
 					count := 0
@@ -195,6 +202,92 @@ func TestEndfieldGraphicsErrors(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestEndfieldGraphicsMotion(t *testing.T) {
+	for _, reduced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reduced=%t", reduced), func(t *testing.T) {
+			a := New()
+			a.SetRuntime(RuntimeState{Stage: "ready"})
+			a.SetDownload("endfield", DownloadState{Stage: "completed"})
+			a.SetLaunchMode("endfield", LaunchModeState{Mode: "automation"})
+			v := ui.NewTester(a.View, 860, 560)
+			v.SetPreferences(ui.Preferences{ReduceMotion: reduced})
+			start := openGraphics(t, v)
+			// Sample the title, clear of the departing options menu on the right.
+			title := ui.Rect{X: start.X + space4, Y: start.Y + space2, W: 160, H: space10}
+			before := rectPixels(v, title)
+			v.Advance(48 * time.Millisecond)
+			mid := graphicsRect(t, v, graphicsPanel)
+			entering := rectPixels(v, title)
+			v.Advance(200 * time.Millisecond)
+			end := graphicsRect(t, v, graphicsPanel)
+			visible := rectPixels(v, title)
+			if bytes.Equal(before, entering) || bytes.Equal(entering, visible) {
+				t.Fatal("title did not fade in")
+			}
+			if reduced {
+				if start != mid || mid != end {
+					t.Fatalf("reduced motion moved panel: %v %v %v", start, mid, end)
+				}
+			} else if !(start.Y > mid.Y && mid.Y > end.Y) {
+				t.Fatalf("panel did not rise from the card: %v %v %v", start, mid, end)
+			}
+			card := graphicsRect(t, v, "游戏启动卡片")
+			for _, panel := range []ui.Rect{start, mid, end} {
+				if panel.Y < space4 || panel.Y+panel.H > card.Y-space2 {
+					t.Fatalf("moving panel %+v outside available area above %+v", panel, card)
+				}
+			}
+			v.Key(0, ui.KeyEscape)
+			v.Advance(64 * time.Millisecond)
+			leaving := rectPixels(v, title)
+			v.Advance(110 * time.Millisecond)
+			if bytes.Equal(visible, leaving) || bytes.Equal(leaving, rectPixels(v, title)) || v.HasText(graphicsPanel) {
+				t.Fatal("Escape did not leave a fading, non-interactive panel")
+			}
+		})
+	}
+}
+
+func TestEndfieldGraphicsInterruptAndBackendFade(t *testing.T) {
+	a := New()
+	a.SetRuntime(RuntimeState{Stage: "ready"})
+	a.SetDownload("endfield", DownloadState{Stage: "completed"})
+	v := ui.NewTester(a.View, 1080, 700)
+	openGraphics(t, v)
+	v.Advance(48 * time.Millisecond)
+	v.Key(0, ui.KeyEscape)
+	if v.HasText(graphicsPanel) {
+		t.Fatal("Escape ignored during entrance")
+	}
+	graphicsClick(t, v, "更多选项")
+	graphicsClick(t, v, "图形与性能")
+	v.Advance(250 * time.Millisecond)
+	panel := graphicsRect(t, v, graphicsPanel)
+	retina := graphicsRect(t, v, "Retina 高分屏模式")
+	fps := graphicsRect(t, v, "60 FPS")
+	disabled := rectPixels(v, fps)
+	graphicsClick(t, v, "DX11 (DXMT)")
+	v.Advance(64 * time.Millisecond)
+	changing := rectPixels(v, fps)
+	v.Advance(200 * time.Millisecond)
+	if bytes.Equal(disabled, changing) || bytes.Equal(changing, rectPixels(v, fps)) {
+		t.Fatal("DXMT controls did not fade into their enabled state")
+	}
+	graphicsClick(t, v, "DLSS → MetalFX（实验）")
+	v.Advance(40 * time.Millisecond)
+	graphicsClick(t, v, "Vulkan（推荐）")
+	graphicsClick(t, v, "60 FPS")
+	if a.EndfieldGraphics().FrameCap != 0 {
+		t.Fatal("disabled frame cap accepted input during transition")
+	}
+	for _, delay := range []time.Duration{40 * time.Millisecond, 200 * time.Millisecond} {
+		v.Advance(delay)
+		if graphicsRect(t, v, graphicsPanel) != panel || graphicsRect(t, v, "Retina 高分屏模式") != retina {
+			t.Fatal("backend hint moved panel or display controls")
 		}
 	}
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"slices"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -88,20 +89,32 @@ func (a *App) endfieldGraphicsPanel(c *ui.Context, card ui.Rect) {
 	maxH := bottom - space4
 	sidebar := float32(a.Presentation().SidebarWidth)
 
-	ui.Overlay(c, func() {
-		ui.Box(c.Key("graphics-backdrop")).Absolute().Left(sidebar).Top(0).Size(winW-sidebar, winH).
-			OnClick(func() { a.endfieldGraphicsOpen = false })
-		panel := ui.Column(c.Key("graphics-panel")).Absolute().Left(x).Bottom(winH-bottom).Width(width).MaxHeight(maxH).Padding(space2, 0).
-			Background(colors.cardPanel).TextColor(t.Text).Border(1, t.Border).Radius(radiusLarge).
-			Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.14)).
-			Role(ui.RolePopup).Label("终末地图形与性能")
-		if panel.OverlayShortcut(0, ui.KeyEscape) || panel.PressedOutside() {
-			a.endfieldGraphicsOpen = false
-		}
-		panel.Children(func() {
-			ui.Scroll(c.Key("graphics-scroll")).FillWidth().Padding(space2, space4).Gap(space2).
-				Children(func() { a.endfieldGraphicsControls(c) })
-		})
+	ui.Box(c.Key("graphics-backdrop")).Absolute().Left(sidebar).Top(0).Size(winW-sidebar, winH).
+		OnClick(func() { a.endfieldGraphicsOpen = false })
+	panel := ui.Column(c.Key("graphics-panel")).Absolute().Left(x).Bottom(winH-bottom).Width(width).MaxHeight(maxH).Padding(space2, 0).
+		Background(colors.cardPanel.Mix(colors.menuSurface, .25)).TextColor(t.Text).Border(1, colors.segThumbBorder).Radius(radiusLarge).
+		Shadow(0, space1, space4, 0, ui.RGBA(0, 0, 0, .09)).
+		Role(ui.RolePopup).Label("终末地图形与性能")
+	// MyGo repositions absolute overlays after layout transitions, so use a
+	// transform for the lift. The non-interactive exit copy keeps that offset.
+	const enterDuration = 200 * time.Millisecond
+	entered := ui.Local(panel, "entered", func() bool { return false })
+	transition := ui.ElementTransition{Duration: reduceMotionFadeDuration, Ease: ui.EaseInOut, Colors: true, Enter: &ui.Motion{}}
+	if !*entered && !c.Preferences().ReduceMotion {
+		panel.Jump("lift", space1)
+		transition.Duration = enterDuration
+		transition.Ease = drawerEase
+	}
+	*entered = true
+	offset := panel.AnimateWith("lift", 0, enterDuration, drawerEase)
+	transition.Exit = &ui.Motion{Y: space1 - offset}
+	panel.Translate(0, offset).Transition(transition)
+	if panel.OverlayShortcut(0, ui.KeyEscape) || panel.PressedOutside() {
+		a.endfieldGraphicsOpen = false
+	}
+	panel.Children(func() {
+		ui.Scroll(c.Key("graphics-scroll")).FillWidth().Padding(space1, space5, space2).Gap(space2).
+			Children(func() { a.endfieldGraphicsControls(c) })
 	})
 }
 
@@ -109,25 +122,29 @@ func (a *App) endfieldGraphicsControls(c *ui.Context) {
 	t := c.Theme()
 	next, busy := a.endfieldGraphics, a.endfieldGraphicsBusy
 	vulkan := next.Backend == "vulkan"
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "终末地图形与性能").FontSize(fontTitle).FontWeight(weightBold).TextColor(t.Text)
+	ui.Row(c).FillWidth().Margin(0, 0, space1, 0).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "终末地图形与性能").FontSize(fontTitle).FontWeight(weightSemibold).TextColor(t.Text).Focusable().AutoFocus().FocusRing(false)
 		ui.Spacer(c)
 		defaults := DefaultEndfieldGraphicsState()
 		defaults.WineDebug = a.endfieldGraphics.WineDebug
-		reset := ui.ButtonBase(c.Key("endfield-reset")).Height(settingsButtonHeight).Padding(0, space4).Label("恢复推荐默认").
+		reset := ui.ButtonBase(c.Key("endfield-reset")).Height(space8).Padding(0, space2).Label("恢复推荐默认").
 			Disabled(busy || a.onChangeEndfieldGraphics == nil || (next == defaults && a.endfieldGraphicsLoadError == "")).
 			OnClick(func() { a.changeEndfieldGraphics(defaults) })
-		a.buttonFeedbackStyle(reset, t, buttonStyle{radius: radiusSmall})
-		reset.Children(func() { ui.Text(c, "恢复推荐默认").FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
+		a.buttonFeedbackStyle(reset, t, buttonStyle{transparent: true, radius: radiusSmall})
+		reset.Children(func() { ui.Text(c, "恢复推荐默认").FontSize(fontBody).TextColor(t.TextMuted).SingleLine() })
 	})
 	if a.GameBusy("endfield") {
 		ui.Text(c, "终末地运行中，更改将在下次启动时生效").FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
 	}
 	a.endfieldGraphicsErrors(c)
+	const labelWidth, segmentHeight = 92, 28
 	segment := func(key, label string, selected int, disabled bool, options []segmentedOption, selectOption func(int)) {
-		ui.Row(c.Key(key)).FillWidth().Gap(space2).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, label).Width(space12 * 2).FontSize(fontBody).FontWeight(weightMedium)
-			segmentedControl(c, key, selected, space6, space3, disabled, options, func(i int, _ bool) {
+		ui.Row(c.Key(key)).FillWidth().Gap(space3).AlignItems(ui.Center).Children(func() {
+			title := ui.Text(c, label).Width(labelWidth).FontSize(fontBody).FontWeight(weightMedium)
+			if disabled {
+				title.TextColor(t.TextMuted)
+			}
+			segmentedControl(c, key, selected, segmentHeight, space2, disabled, options, func(i int, _ bool) {
 				selectOption(i)
 				a.changeEndfieldGraphics(next)
 			})
@@ -137,28 +154,39 @@ func (a *App) endfieldGraphicsControls(c *ui.Context) {
 		{key: "vulkan", label: "Vulkan（推荐）"},
 		{key: "dxmt", label: "DX11 (DXMT)"},
 	}, func(i int) { next.Backend = endfieldBackends[i] })
-	segment("frame-cap", "帧率上限", slices.Index(endfieldFrameCaps, next.FrameCap), busy || vulkan, []segmentedOption{
-		{key: "unlimited", label: "不限"},
-		{key: "120", label: "120 FPS"},
-		{key: "60", label: "60 FPS"},
-	}, func(i int) { next.FrameCap = endfieldFrameCaps[i] })
-	segment("metalfx", "MetalFX 超分", slices.Index(endfieldMetalFX, next.MetalFX), busy || vulkan, []segmentedOption{
-		{key: "off", label: "关闭"},
-		{key: "spatial", label: "空间超分"},
-		{key: "nvext", label: "DLSS → MetalFX（实验）"},
-	}, func(i int) { next.MetalFX = endfieldMetalFX[i] })
-	if vulkan {
-		ui.Text(c, "仅在使用 DX11 (DXMT) 时生效").FontSize(fontBody).TextColor(t.TextMuted)
-	} else if next.MetalFX == "nvext" {
-		ui.Text(c, "依赖运行库 DXMT 修复，若黑屏请切回关闭").FontSize(fontBody).TextColor(t.Warning)
-	}
+	fade := ui.ElementTransition{Duration: segmentColorDuration, Ease: ui.EaseInOut, Colors: true,
+		Enter: &ui.Motion{Opacity: 0}, Exit: &ui.Motion{Opacity: 0}}
+	// Cross-fade the disabled controls without delaying their input guard.
+	ui.Column(c.Key("dxmt-options")).FillWidth().Gap(space1).Children(func() {
+		ui.Column(c.Key(vulkan)).FillWidth().Gap(space2).Transition(fade).Children(func() {
+			segment("frame-cap", "帧率上限", slices.Index(endfieldFrameCaps, next.FrameCap), busy || vulkan, []segmentedOption{
+				{key: "unlimited", label: "不限"},
+				{key: "120", label: "120 FPS"},
+				{key: "60", label: "60 FPS"},
+			}, func(i int) { next.FrameCap = endfieldFrameCaps[i] })
+			segment("metalfx", "MetalFX 超分", slices.Index(endfieldMetalFX, next.MetalFX), busy || vulkan, []segmentedOption{
+				{key: "off", label: "关闭"},
+				{key: "spatial", label: "空间超分"},
+				{key: "nvext", label: "DLSS → MetalFX（实验）"},
+			}, func(i int) { next.MetalFX = endfieldMetalFX[i] })
+		})
+		ui.Box(c.Key("hint")).FillWidth().Height(space5).Padding(0, 0, 0, labelWidth+space3).Children(func() {
+			if vulkan {
+				ui.Text(c.Key("dxmt-only"), "仅在使用 DX11 (DXMT) 时生效").FontSize(fontBody).TextColor(t.TextMuted).Transition(fade)
+			} else if next.MetalFX == "nvext" {
+				ui.Text(c.Key("nvext"), "依赖运行库 DXMT 修复，若黑屏请切回关闭").FontSize(fontBody).TextColor(t.Warning).Transition(fade)
+			}
+		})
+	})
 	check := func(key, label, description string, value *bool) {
-		ui.Row(c.Key(key)).FillWidth().Gap(space3).AlignItems(ui.Center).Children(func() {
-			ui.Checkbox(c.Key(key), value, label).Width(space12 * 4).Label(label).Description(description).Disabled(busy).
+		ui.Column(c.Key(key)).Gap(space1).Children(func() {
+			ui.Checkbox(c.Key(key), value, label).Label(label).FontWeight(weightMedium).Description(description).Disabled(busy).
 				OnChange(func() { a.changeEndfieldGraphics(next) })
-			ui.Text(c, description).FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
+			ui.Text(c, description).Margin(0, 0, 0, space6).FontSize(fontBody).TextColor(t.TextMuted)
 		})
 	}
-	check("endfield-retina", "Retina 高分屏模式", "关闭可降低显存占用", &next.RetinaMode)
-	check("endfield-metal-hud", "Metal 性能浮层（HUD）", "启动游戏后显示实时 FPS 与帧时间", &next.MetalHUD)
+	ui.Row(c.Key("display-options")).FillWidth().Justify(ui.SpaceBetween).Children(func() {
+		check("endfield-retina", "Retina 高分屏模式", "关闭可降低显存占用", &next.RetinaMode)
+		check("endfield-metal-hud", "Metal 性能浮层（HUD）", "启动游戏后显示实时 FPS 与帧时间", &next.MetalHUD)
+	})
 }

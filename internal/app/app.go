@@ -433,6 +433,12 @@ func (a *App) View(c *ui.Context) {
 		})
 		a.sidebarToggle(c, compactWidth, toggleTop)
 	})
+	// Keep the overlay parent mounted while MyGo paints the panel's exit.
+	ui.Overlay(c, func() {
+		if a.page == endfield && a.endfieldGraphicsOpen {
+			a.endfieldGraphicsPanel(c, a.launchCardHandle.Bounds(c))
+		}
+	})
 }
 
 func (a *App) pageTransition(c *ui.Context, enterY, exitY float32, entering bool) ui.ElementTransition {
@@ -818,11 +824,7 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 		})
 	})
 
-	cardRect := a.launchCardHandle.Bounds(c)
-	a.renderDesktopMenu(c, "launch-options-menu", &a.launchMenu, cardRect, a.launchMenuItems())
-	if a.page == endfield && a.endfieldGraphicsOpen {
-		a.endfieldGraphicsPanel(c, cardRect)
-	}
+	a.renderDesktopMenu(c, "launch-options-menu", &a.launchMenu, a.launchCardHandle.Bounds(c), a.launchMenuItems())
 }
 
 func (a *App) launchOptionsTrigger(c *ui.Context, opacity float32) {
