@@ -85,21 +85,22 @@ func (a *App) endfieldGraphicsPanel(c *ui.Context, card ui.Rect) {
 	width := min(float32(launchCardMaxWidth), winW-2*space4)
 	x := clampCoord(card.X+card.W-width, space4, winW-width-space4)
 	bottom := clampCoord(card.Y-space3, space4, winH-space4)
+	maxH := bottom - space4
+	sidebar := float32(a.Presentation().SidebarWidth)
 
 	ui.Overlay(c, func() {
-		ui.Box(c.Key("graphics-backdrop")).Absolute().Left(0).Top(0).Size(winW, winH).
+		ui.Box(c.Key("graphics-backdrop")).Absolute().Left(sidebar).Top(0).Size(winW-sidebar, winH).
 			OnClick(func() { a.endfieldGraphicsOpen = false })
-		// The spacer collapses before the panel reaches the top window inset.
-		ui.Column(c.Key("graphics-anchor")).Absolute().Left(x).Top(space4).Size(width, bottom-space4).PassThrough().Children(func() {
-			ui.Spacer(c).PassThrough()
-			panel := ui.Column(c.Key("graphics-panel")).FillWidth().Shrink(0).Gap(space2).Padding(space4).
-				Background(colors.cardPanel).TextColor(t.Text).Border(1, t.Border).Radius(radiusLarge).
-				Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.14)).
-				Role(ui.RolePopup).Label("终末地图形与性能")
-			if panel.OverlayShortcut(0, ui.KeyEscape) {
-				a.endfieldGraphicsOpen = false
-			}
-			panel.Children(func() { a.endfieldGraphicsControls(c) })
+		panel := ui.Column(c.Key("graphics-panel")).Absolute().Left(x).Bottom(winH-bottom).Width(width).MaxHeight(maxH).Padding(space2, 0).
+			Background(colors.cardPanel).TextColor(t.Text).Border(1, t.Border).Radius(radiusLarge).
+			Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.14)).
+			Role(ui.RolePopup).Label("终末地图形与性能")
+		if panel.OverlayShortcut(0, ui.KeyEscape) || panel.PressedOutside() {
+			a.endfieldGraphicsOpen = false
+		}
+		panel.Children(func() {
+			ui.Scroll(c.Key("graphics-scroll")).FillWidth().Padding(space2, space4).Gap(space2).
+				Children(func() { a.endfieldGraphicsControls(c) })
 		})
 	})
 }

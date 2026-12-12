@@ -782,6 +782,14 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 						tooltip(c, message, a.channelSaveError)
 					}
 					a.runtimeDetails(c, false)
+					if a.page == endfield {
+						mounted := ui.Local(card, "graphics-errors-mounted", func() bool { return false })
+						hasError := a.endfieldGraphicsLoadError != "" || a.endfieldGraphicsSaveError != ""
+						cardRevealRow(c, card, *mounted, "graphics-error-endfield", hasError, 0, 0, false, func() {
+							a.endfieldGraphicsErrors(c)
+						})
+						*mounted = true
+					}
 					if launchReady {
 						a.launchDetails(c, secondaryOpacity)
 					} else {
