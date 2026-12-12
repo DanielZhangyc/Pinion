@@ -23,6 +23,17 @@ const (
 	ArknightsChannelOfficial = "arknights"
 	ArknightsChannelBilibili = "arknights-bilibili"
 
+	EndfieldBackendDXMT   = "dxmt"
+	EndfieldBackendVulkan = "vulkan"
+
+	EndfieldMetalFXOff     = "off"
+	EndfieldMetalFXSpatial = "spatial"
+	EndfieldMetalFXNVExt   = "nvext"
+
+	EndfieldFrameCapUnlimited = 0
+	EndfieldFrameCap60        = 60
+	EndfieldFrameCap120       = 120
+
 	DefaultScriptingResolution = "1280x720"
 
 	// macOS struct sockaddr_un.sun_path is 104 bytes including the trailing NUL.
@@ -52,10 +63,105 @@ type GameSettings struct {
 }
 
 type GamesSettings struct {
-	ArknightsChannel  string       `json:"arknights_channel,omitempty"`
-	Arknights         GameSettings `json:"arknights,omitzero"`
-	ArknightsBilibili GameSettings `json:"arknights-bilibili,omitzero"`
-	Endfield          GameSettings `json:"endfield,omitzero"`
+	ArknightsChannel  string            `json:"arknights_channel,omitempty"`
+	EndfieldGraphics  *EndfieldGraphics `json:"endfield_graphics,omitempty"`
+	Arknights         GameSettings      `json:"arknights,omitzero"`
+	ArknightsBilibili GameSettings      `json:"arknights-bilibili,omitzero"`
+	Endfield          GameSettings      `json:"endfield,omitzero"`
+}
+
+// EndfieldGraphics is validated on use so unrelated updates preserve invalid choices.
+type EndfieldGraphics struct {
+	Backend    string `json:"backend,omitempty"`
+	FrameCap   *int   `json:"frame_cap,omitempty"`
+	MetalFX    string `json:"metalfx,omitempty"`
+	RetinaMode *bool  `json:"retina_mode,omitempty"`
+	MetalHUD   bool   `json:"metal_hud,omitempty"`
+	WineDebug  bool   `json:"wine_debug,omitempty"`
+}
+
+type ResolvedEndfieldGraphics struct {
+	Backend    string
+	FrameCap   int
+	MetalFX    string
+	RetinaMode bool
+	MetalHUD   bool
+	WineDebug  bool
+}
+
+func DefaultEndfieldGraphics() ResolvedEndfieldGraphics {
+	return ResolvedEndfieldGraphics{
+		Backend:    EndfieldBackendDXMT,
+		FrameCap:   EndfieldFrameCap120,
+		MetalFX:    EndfieldMetalFXOff,
+		RetinaMode: true,
+	}
+}
+
+func (g *EndfieldGraphics) Resolve() (ResolvedEndfieldGraphics, error) {
+	r := DefaultEndfieldGraphics()
+	if g == nil {
+		return r, nil
+	}
+	if g.Backend != "" {
+		r.Backend = g.Backend
+	}
+	if g.FrameCap != nil {
+		r.FrameCap = *g.FrameCap
+	}
+	if g.MetalFX != "" {
+		r.MetalFX = g.MetalFX
+	}
+	if g.RetinaMode != nil {
+		r.RetinaMode = *g.RetinaMode
+	}
+	r.MetalHUD = g.MetalHUD
+	r.WineDebug = g.WineDebug
+	return r, r.Validate()
+}
+
+func (r ResolvedEndfieldGraphics) Validate() error {
+	switch r.Backend {
+	case EndfieldBackendDXMT, EndfieldBackendVulkan:
+	default:
+		return fmt.Errorf("invalid games.endfield_graphics.backend: %q", r.Backend)
+	}
+	switch r.FrameCap {
+	case EndfieldFrameCapUnlimited, EndfieldFrameCap60, EndfieldFrameCap120:
+	default:
+		return fmt.Errorf("invalid games.endfield_graphics.frame_cap: %d", r.FrameCap)
+	}
+	switch r.MetalFX {
+	case EndfieldMetalFXOff, EndfieldMetalFXSpatial, EndfieldMetalFXNVExt:
+	default:
+		return fmt.Errorf("invalid games.endfield_graphics.metalfx: %q", r.MetalFX)
+	}
+	return nil
+}
+
+func (r ResolvedEndfieldGraphics) Persisted() *EndfieldGraphics {
+	return &EndfieldGraphics{
+		Backend:    r.Backend,
+		FrameCap:   &r.FrameCap,
+		MetalFX:    r.MetalFX,
+		RetinaMode: &r.RetinaMode,
+		MetalHUD:   r.MetalHUD,
+		WineDebug:  r.WineDebug,
+	}
+}
+
+func (g *EndfieldGraphics) Clone() *EndfieldGraphics {
+	if g == nil {
+		return nil
+	}
+	clone := *g
+	if g.FrameCap != nil {
+		clone.FrameCap = new(*g.FrameCap)
+	}
+	if g.RetinaMode != nil {
+		clone.RetinaMode = new(*g.RetinaMode)
+	}
+	return &clone
 }
 
 type AutomationSettings struct {

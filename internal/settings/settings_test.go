@@ -3,8 +3,10 @@ package settings
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -85,6 +87,192 @@ func TestSaveAndLoad(t *testing.T) {
 	entries, err = os.ReadDir(filepath.Dir(path))
 	if err != nil || len(entries) != 1 || entries[0].Name() != "settings.json" {
 		t.Fatalf("Save left temporary files: %v, %v", entries, err)
+	}
+}
+
+func TestEndfieldGraphicsDefaultsAndMigration(t *testing.T) {
+	want := ResolvedEndfieldGraphics{Backend: "dxmt", FrameCap: 120, MetalFX: "off", RetinaMode: true}
+	for _, tc := range []struct{ data, backup string }{
+		{"", ""},
+		{`{"download_directory":"/legacy"}`, ".v0.bak"},
+		{`{"schema_version":1,"download_directory":"/legacy"}`, ".v1.bak"},
+		{`{"schema_version":2}`, ""},
+		{`{"schema_version":2,"games":{"endfield_graphics":{}}}`, ""},
+	} {
+		store := New(filepath.Join(t.TempDir(), "settings.json"))
+		if tc.data != "" {
+			if err := os.WriteFile(store.path, []byte(tc.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		prefs, err := store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := prefs.Games.EndfieldGraphics.Resolve(); err != nil || got != want {
+			t.Fatalf("defaults for %q = %+v, %v", tc.data, got, err)
+		}
+		if tc.backup == "" {
+			continue
+		}
+		changed := want
+		changed.FrameCap = 60
+		if err := store.UpdateEndfieldGraphics(changed); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(store.path + tc.backup); err != nil || string(data) != tc.data {
+			t.Fatalf("backup %s = %q, %v", tc.backup, data, err)
+		}
+		res, err := store.LoadResult()
+		if err != nil || res.FromVersion != 2 || res.Settings.Downloads.Directory != "/legacy" {
+			t.Fatalf("migration = %+v, %v", res, err)
+		}
+		if got, err := res.Settings.Games.EndfieldGraphics.Resolve(); err != nil || got != changed {
+			t.Fatalf("migrated graphics = %+v, %v", got, err)
+		}
+	}
+}
+
+func TestEndfieldGraphicsRoundTripAndClone(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "settings.json"))
+	for _, fx := range []string{"spatial", "nvext"} {
+		want := ResolvedEndfieldGraphics{
+			Backend: "vulkan", FrameCap: 0, MetalFX: fx, RetinaMode: false, MetalHUD: true, WineDebug: true,
+		}
+		prefs := Default()
+		prefs.Games.EndfieldGraphics = want.Persisted()
+		if err := store.Save(prefs); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.Load()
+		if err != nil || !reflect.DeepEqual(got, prefs) {
+			t.Fatalf("round trip = %+v, %v", got, err)
+		}
+		raw := got.Games.EndfieldGraphics
+		clone := raw.Clone()
+		if resolved, err := clone.Resolve(); err != nil || resolved != want {
+			t.Fatalf("cloned graphics = %+v, %v", resolved, err)
+		}
+		clone.Backend, *clone.FrameCap, *clone.RetinaMode = "dxmt", 60, true
+		if !reflect.DeepEqual(raw, prefs.Games.EndfieldGraphics) {
+			t.Fatalf("clone mutated original: %+v", raw)
+		}
+	}
+	var absent *EndfieldGraphics
+	if absent.Clone() != nil || *(&EndfieldGraphics{}).Clone() != (EndfieldGraphics{}) {
+		t.Fatal("Clone populated omitted settings")
+	}
+}
+
+func TestInvalidEndfieldGraphicsAreIsolated(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		bad   ResolvedEndfieldGraphics
+	}{
+		{"backend", ResolvedEndfieldGraphics{Backend: "opengl", MetalFX: "off"}},
+		{"frame_cap", ResolvedEndfieldGraphics{Backend: "dxmt", FrameCap: -1, MetalFX: "off"}},
+		{"frame_cap", ResolvedEndfieldGraphics{Backend: "dxmt", FrameCap: 90, MetalFX: "off"}},
+		{"metalfx", ResolvedEndfieldGraphics{Backend: "dxmt", MetalFX: "dlss"}},
+	} {
+		store := New(filepath.Join(t.TempDir(), "settings.json"))
+		raw := fmt.Sprintf(`{"schema_version":2,"games":{"endfield_graphics":{"backend":%q,"frame_cap":%d,"metalfx":%q,"retina_mode":false}}}`, tc.bad.Backend, tc.bad.FrameCap, tc.bad.MetalFX)
+		if err := os.WriteFile(store.path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		prefs, err := store.Load()
+		if err != nil || !reflect.DeepEqual(prefs.Games.EndfieldGraphics, tc.bad.Persisted()) {
+			t.Fatalf("Load %s = %+v, %v", raw, prefs, err)
+		}
+		check := func(err error) {
+			t.Helper()
+			if err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("expected %s error for %s, got %v", tc.field, raw, err)
+			}
+			if data, err := os.ReadFile(store.path); err != nil || string(data) != raw {
+				t.Fatalf("invalid graphics changed file: %q, %v", data, err)
+			}
+		}
+		_, err = prefs.Games.EndfieldGraphics.Resolve()
+		check(err)
+		check(store.Save(prefs))
+		check(store.UpdateEndfieldGraphics(tc.bad))
+	}
+	for _, bad := range []ResolvedEndfieldGraphics{{Backend: "dxmt"}, {MetalFX: "off"}} {
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("accepted empty resolved enum: %+v", bad)
+		}
+	}
+}
+
+func TestEndfieldGraphicsRepairPreservesV2Settings(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "settings.json"))
+	const raw = `{
+		"schema_version":2,"downloads":{"directory":"/old"},"appearance":{"accent_color":"auto"},
+		"games":{"arknights_channel":"arknights","arknights":{"launch_mode":"automation"},
+			"arknights-bilibili":{"launch_mode":"normal"},"endfield":{"launch_mode":"normal"},
+			"endfield_graphics":{"backend":"opengl","wine_debug":true}},
+		"automation":{"dir":"/tmp/fw-test"}
+	}`
+	if err := os.WriteFile(store.path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := Default()
+	want.Downloads.Directory = "/old"
+	want.Appearance.AccentColor = "auto"
+	want.Games.ArknightsChannel = ArknightsChannelOfficial
+	want.Games.Arknights.LaunchMode = LaunchModeAutomation
+	want.Games.ArknightsBilibili.LaunchMode = LaunchModeNormal
+	want.Games.Endfield.LaunchMode = LaunchModeNormal
+	want.Games.EndfieldGraphics = &EndfieldGraphics{Backend: "opengl", WineDebug: true}
+	want.Automation.Dir = "/tmp/fw-test"
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.Load()
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("Load = %+v (%+v), %v; want %+v (%+v)", got, got.Games.EndfieldGraphics, err, want, want.Games.EndfieldGraphics)
+		}
+	}
+	check(nil)
+	want.Games.ArknightsChannel = ArknightsChannelBilibili
+	check(store.UpdateArknightsChannel(want.Games.ArknightsChannel))
+	want.Appearance.AccentColor = "#18d1ff"
+	check(store.UpdateAccentColor(want.Appearance.AccentColor))
+	want.Games.Endfield = GameSettings{LaunchMode: LaunchModeAutomation, ScriptingResolution: "1920x1080"}
+	check(store.UpdateGame("endfield", want.Games.Endfield))
+	root := filepath.Join(t.TempDir(), "games")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	want.Downloads.Directory = root
+	check(store.UpdateOrRecover(func(prefs *Settings, loadErr error) error {
+		prefs.Downloads.Directory = root
+		return loadErr
+	}))
+	if err := os.Rename(root, root+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+	repaired := DefaultEndfieldGraphics()
+	repaired.WineDebug = true
+	want.Games.EndfieldGraphics = repaired.Persisted()
+	check(store.UpdateEndfieldGraphics(repaired))
+}
+
+func TestEndfieldGraphicsUpdateRefusesUnreadableSchemas(t *testing.T) {
+	store := New(filepath.Join(t.TempDir(), "settings.json"))
+	for _, raw := range []string{`{`, `{"schema_version":2,"games":{"endfield_graphics":{"frame_cap":"60"}}}`, `{"schema_version":3}`} {
+		if err := os.WriteFile(store.path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		err := store.UpdateEndfieldGraphics(DefaultEndfieldGraphics())
+		if err == nil || errors.Is(err, ErrUnsupportedVersion) != (raw == `{"schema_version":3}`) {
+			t.Fatalf("UpdateEndfieldGraphics for %s = %v", raw, err)
+		}
+		if data, err := os.ReadFile(store.path); err != nil || string(data) != raw {
+			t.Fatalf("failed update changed file: %q, %v", data, err)
+		}
 	}
 }
 
