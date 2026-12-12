@@ -151,12 +151,86 @@ func verifyFile(path, expected string, executable bool) (resultErr error) {
 	return nil
 }
 
-func (r Runtime) environment(prefix string) []string {
+type LaunchOptions struct {
+	Backend    string
+	FrameCap   int
+	MetalFX    string
+	RetinaMode *bool
+	MetalHUD   bool
+	WineDebug  bool
+}
+
+func (o LaunchOptions) Validate() error {
+	if o.Backend != "dxmt" && o.Backend != "vulkan" {
+		return fmt.Errorf("不支持的 Wine 图形后端：%s", o.Backend)
+	}
+	switch o.FrameCap {
+	case 0, 60, 120:
+	default:
+		return fmt.Errorf("invalid Wine frame_cap: %d", o.FrameCap)
+	}
+	switch o.MetalFX {
+	case "", "off", "spatial", "nvext":
+	default:
+		return fmt.Errorf("invalid Wine metalfx: %q", o.MetalFX)
+	}
+	return nil
+}
+
+func (o LaunchOptions) retina() string {
+	if o.RetinaMode != nil && !*o.RetinaMode {
+		return "n"
+	}
+	return "y"
+}
+
+const wineDebugChannels = "err+all,fixme-all"
+
+func (o LaunchOptions) debug() string {
+	if o.WineDebug {
+		return wineDebugChannels
+	}
+	return "-all"
+}
+
+func (o LaunchOptions) LogSummary(graphicsArg string) string {
+	if o.Backend == "vulkan" {
+		o.FrameCap, o.MetalFX = 0, "off"
+	} else if o.MetalFX == "" {
+		o.MetalFX = "off"
+	}
+	return fmt.Sprintf("backend=%s arg=%s frame_cap=%d metalfx=%s retina=%s metal_hud=%t winedebug=%s",
+		o.Backend, graphicsArg, o.FrameCap, o.MetalFX, o.retina(), o.MetalHUD, o.debug())
+}
+
+func (r Runtime) environment(prefix string, opts LaunchOptions) ([]string, error) {
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+	env := r.baseEnvironment(prefix, opts.debug())
+	if opts.MetalHUD {
+		env = append(env, "MTL_HUD_ENABLED=1")
+	}
+	if opts.Backend == "dxmt" {
+		if opts.FrameCap > 0 {
+			env = append(env, fmt.Sprintf("DXMT_CONFIG=d3d11.preferredMaxFrameRate=%d", opts.FrameCap))
+		}
+		switch opts.MetalFX {
+		case "spatial":
+			env = append(env, "DXMT_METALFX_SPATIAL_SWAPCHAIN=1")
+		case "nvext":
+			env = append(env, "DXMT_ENABLE_NVEXT=1")
+		}
+	}
+	return env, nil
+}
+
+func (r Runtime) baseEnvironment(prefix, debug string) []string {
 	var env []string
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		polluted := false
-		for _, family := range []string{"CX_", "WINE", "FINEWINE_AUTOMATION_", "DYLD_", "GST_", "DXVK_", "DXMT_", "VK_", "MVK_", "D3DMETAL_", "METAL_", "MTL_", "MESA_", "PROTON_", "ROSETTA_", "__GL_"} {
+		for _, family := range []string{"CX_", "WINE", "FINEWINE_", "DYLD_", "GST_", "DXVK_", "DXMT_", "VK_", "MVK_", "D3DMETAL_", "METAL_", "MTL_", "MESA_", "PROTON_", "ROSETTA_", "__GL_"} {
 			if strings.HasPrefix(key, family) {
 				polluted = true
 				break
@@ -177,7 +251,7 @@ func (r Runtime) environment(prefix string) []string {
 		"GST_PLUGIN_PATH_1_0="+filepath.Join(r.Root, "lib", "gstreamer-1.0"),
 		"GST_PLUGIN_SCANNER_1_0="+filepath.Join(r.Root, "libexec", "gst-plugin-scanner"),
 		"GST_REGISTRY_1_0="+filepath.Join(prefix, ".gryph-gstreamer-registry-x86_64.bin"),
-		"WINEMSYNC=1", "ROSETTA_ADVERTISE_AVX=1", "WINEDEBUG=err+all,fixme-all",
+		"WINEMSYNC=1", "ROSETTA_ADVERTISE_AVX=1", "WINEDEBUG="+debug,
 	)
 }
 
@@ -187,22 +261,24 @@ const prefixSchema = 2
 type prefixProfile struct {
 	Schema           int    `json:"schema"`
 	Backend          string `json:"backend"`
+	RetinaMode       string `json:"retinaMode,omitempty"`
+	RetinaPending    bool   `json:"retinaPending,omitempty"`
 	RuntimeID        string `json:"runtimeId"`
 	Ready            bool   `json:"ready"`
 	PendingRuntimeID string `json:"pendingRuntimeId,omitempty"`
 }
 
-// Prepare initializes only a launcher-owned prefix and rejects backend changes.
+// Prepare initializes or migrates only a launcher-owned prefix.
 // It never imports, resets, or terminates an existing CrossOver bottle.
-func (r Runtime) Prepare(ctx context.Context, prefix, backend string, output io.Writer) (resultErr error) {
+func (r Runtime) Prepare(ctx context.Context, prefix string, opts LaunchOptions, output io.Writer) (resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !filepath.IsAbs(prefix) || !filepath.IsAbs(r.Root) || r.id == "" {
 		return errors.New("Wine 运行环境未验证，或容器路径不是绝对路径")
 	}
-	if backend != "dxmt" && backend != "vulkan" {
-		return fmt.Errorf("不支持的 Wine 图形后端：%s", backend)
+	if err := opts.Validate(); err != nil {
+		return err
 	}
 	marker := filepath.Join(prefix, "gryph-prefix.json")
 	if info, err := os.Lstat(prefix); errors.Is(err, os.ErrNotExist) {
@@ -218,15 +294,21 @@ func (r Runtime) Prepare(ctx context.Context, prefix, backend string, output io.
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
+	defer func() {
+		if err := lock.Close(); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return ErrPrefixBusy
 		}
 		return fmt.Errorf("锁定 Wine 容器准备流程：%w", err)
 	}
+	var configured prefixProfile
 	data, err := os.ReadFile(marker)
-	if errors.Is(err, os.ErrNotExist) {
+	newPrefix := errors.Is(err, os.ErrNotExist)
+	if newPrefix {
 		entries, err := os.ReadDir(prefix)
 		if err != nil {
 			return err
@@ -236,64 +318,61 @@ func (r Runtime) Prepare(ctx context.Context, prefix, backend string, output io.
 				return errors.New("现有 Wine 容器缺少 Pinion 容器标记（gryph-prefix.json），无法自动采用；请迁移用户数据至独立容器")
 			}
 		}
-		data, err = json.Marshal(prefixProfile{Schema: prefixSchema, Backend: backend, RuntimeID: r.id})
-		if err != nil {
-			return err
-		}
-		if err := writeProfile(marker, prefixProfile{Schema: prefixSchema, Backend: backend, RuntimeID: r.id}); err != nil {
-			return err
-		}
+		configured = prefixProfile{Schema: prefixSchema, Backend: opts.Backend, RuntimeID: r.id}
 	} else if err != nil {
 		return err
-	}
-	var configured prefixProfile
-	if err := json.Unmarshal(data, &configured); err != nil {
+	} else if err := json.Unmarshal(data, &configured); err != nil {
 		return fmt.Errorf("读取 Wine 容器标记：%w", err)
 	}
-	if (configured.Schema != 1 && configured.Schema != prefixSchema) || configured.Backend != backend || !validRuntimeID(configured.RuntimeID) ||
+	if (configured.Schema != 1 && configured.Schema != prefixSchema) || !validRuntimeID(configured.RuntimeID) ||
+		configured.Backend != "dxmt" && configured.Backend != "vulkan" ||
+		configured.RetinaMode != "" && configured.RetinaMode != "y" && configured.RetinaMode != "n" ||
 		configured.PendingRuntimeID != "" && (configured.Ready || !validRuntimeID(configured.PendingRuntimeID) || configured.PendingRuntimeID == configured.RuntimeID) {
-		return fmt.Errorf("Wine 容器标记或后端无效，当前为 %q，需要 %s", configured.Backend, backend)
+		return fmt.Errorf("Wine 容器标记或后端无效，当前为 %q，需要 %s", configured.Backend, opts.Backend)
 	}
 	if configured.PendingRuntimeID != "" && configured.PendingRuntimeID != r.id {
 		return fmt.Errorf("Wine 容器尚未完成升级至 %q，请使用该版本重试；当前为 %q", configured.PendingRuntimeID, r.id)
 	}
 	upgrading := configured.RuntimeID != r.id
 	preparing := !configured.Ready || upgrading
-	configuring := preparing || configured.Schema < prefixSchema
-	if configuring {
+	desiredRetina := opts.retina()
+	currentRetina := configured.RetinaMode
+	if currentRetina == "" {
+		currentRetina = "y"
+	}
+	retinaChanged := configured.Schema < prefixSchema || configured.RetinaPending || currentRetina != desiredRetina
+	updating := preparing || retinaChanged || configured.Backend != opts.Backend
+	if updating {
 		if err := idlePrefix(prefix); err != nil {
 			return err
 		}
-		var commands [][]string
-		if preparing {
-			boot := "--init"
-			if upgrading {
-				boot = "--update"
-				configured.Ready = false
-				configured.PendingRuntimeID = r.id
-				if err := writeProfile(marker, configured); err != nil {
-					return fmt.Errorf("记录 Wine 容器待升级状态：%w", err)
-				}
-			}
-			commands = [][]string{
-				{"wineboot.exe", boot},
-				{"reg.exe", "add", `HKCU\Software\Wine`, "/v", "Version", "/t", "REG_SZ", "/d", "win11", "/f"},
-				{"reg.exe", "add", `HKCU\Software\Wine\DllOverrides`, "/v", "d3d11", "/t", "REG_SZ", "/d", "builtin", "/f"},
-				{"reg.exe", "add", `HKCU\Software\Wine\DllOverrides`, "/v", "dxgi", "/t", "REG_SZ", "/d", "builtin", "/f"},
-			}
+	}
+	if newPrefix {
+		if err := writeProfile(marker, configured); err != nil {
+			return err
 		}
-		// An existing schema-1 Ready prefix needs only this setting. Keep its
-		// marker at schema 1 until verification and hive persistence succeed so
-		// a failed migration is retried without reinitializing user data.
-		commands = append(commands, []string{"reg.exe", "add", `HKCU\Software\Wine\Mac Driver`, "/v", "RetinaMode", "/t", "REG_SZ", "/d", "y", "/f"})
-		for _, args := range commands {
+	} else if upgrading {
+		configured.Ready = false
+		configured.PendingRuntimeID = r.id
+		if err := writeProfile(marker, configured); err != nil {
+			return fmt.Errorf("记录 Wine 容器待升级状态：%w", err)
+		}
+	} else if !preparing && retinaChanged && !configured.RetinaPending {
+		// A partial registry write needs reconciliation even if the user reverts the option.
+		configured.RetinaPending = true
+		if err := writeProfile(marker, configured); err != nil {
+			return err
+		}
+	}
+	if preparing || retinaChanged {
+		for _, args := range prepareCommands(preparing, upgrading, desiredRetina) {
 			cmd := exec.CommandContext(ctx, filepath.Join(r.Root, "bin", "wine"), args...)
-			cmd.Env, cmd.Stdout, cmd.Stderr = r.environment(prefix), output, output
+			cmd.Env, cmd.Stdout, cmd.Stderr = r.baseEnvironment(prefix, wineDebugChannels), output, output
 			if err := cmd.Run(); err != nil {
 				return fmt.Errorf("准备独立 Wine 容器（%s）失败，初始化尚未完成，可重试：%w", args[0], err)
 			}
 		}
-		if err := r.verifyRegistry(ctx, prefix, output); err != nil {
+		if err := r.verifyRegistry(ctx, prefix, desiredRetina, output); err != nil {
 			return err
 		}
 		// Registry commands update wineserver's in-memory hive. Wait for the
@@ -319,7 +398,10 @@ func (r Runtime) Prepare(ctx context.Context, prefix, backend string, output io.
 	if root != "/" {
 		return errors.New("Wine 容器的 Z: 映射已更改，无法访问游戏目录")
 	}
-	if configuring {
+	if updating {
+		configured.Backend = opts.Backend
+		configured.RetinaMode = desiredRetina
+		configured.RetinaPending = false
 		configured.Schema = prefixSchema
 		configured.RuntimeID = r.id
 		configured.PendingRuntimeID = ""
@@ -331,25 +413,31 @@ func (r Runtime) Prepare(ctx context.Context, prefix, backend string, output io.
 	return nil
 }
 
+var wineServerRoot = fmt.Sprintf("/tmp/.wine-%d", os.Getuid())
+
 // Match server/request.c's server directory and POSIX byte-range lock. Querying
 // F_GETLK neither connects to Wine nor changes its lock or process lifetime.
 func idlePrefix(prefix string) (resultErr error) {
 	var stat syscall.Stat_t
 	if err := syscall.Stat(prefix, &stat); err != nil {
-		return fmt.Errorf("检查 Wine 容器目录：%w", err)
+		return err
 	}
-	path := fmt.Sprintf("/tmp/.wine-%d/server-%x-%x/lock", os.Getuid(), uint64(stat.Dev), uint64(stat.Ino))
+	path := filepath.Join(wineServerRoot, fmt.Sprintf("server-%x-%x", uint64(stat.Dev), uint64(stat.Ino)), "lock")
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("读取 Wine 服务锁：%w", err)
+		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	defer func() {
+		if err := file.Close(); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
 	lock := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: int16(io.SeekStart), Len: 1}
 	if err := syscall.FcntlFlock(file.Fd(), syscall.F_GETLK, &lock); err != nil {
-		return fmt.Errorf("检查 Wine 服务锁：%w", err)
+		return err
 	}
 	if lock.Type != syscall.F_UNLCK {
 		return ErrPrefixBusy
@@ -357,13 +445,34 @@ func idlePrefix(prefix string) (resultErr error) {
 	return nil
 }
 
-func (r Runtime) verifyRegistry(ctx context.Context, prefix string, output io.Writer) error {
-	for _, query := range []struct{ key, name, expected string }{
+func expectedRegistry(retina string) []struct{ key, name, expected string } {
+	return []struct{ key, name, expected string }{
 		{`HKCU\Software\Wine`, "Version", "win11"},
 		{`HKCU\Software\Wine\DllOverrides`, "d3d11", "builtin"},
 		{`HKCU\Software\Wine\DllOverrides`, "dxgi", "builtin"},
-		{`HKCU\Software\Wine\Mac Driver`, "RetinaMode", "y"},
-	} {
+		{`HKCU\Software\Wine\Mac Driver`, "RetinaMode", retina},
+	}
+}
+
+func prepareCommands(preparing, upgrading bool, retina string) [][]string {
+	var commands [][]string
+	if preparing {
+		boot := "--init"
+		if upgrading {
+			boot = "--update"
+		}
+		commands = append(commands, []string{"wineboot.exe", boot})
+	}
+	for _, value := range expectedRegistry(retina) {
+		if preparing || value.name == "RetinaMode" {
+			commands = append(commands, []string{"reg.exe", "add", value.key, "/v", value.name, "/t", "REG_SZ", "/d", value.expected, "/f"})
+		}
+	}
+	return commands
+}
+
+func (r Runtime) verifyRegistry(ctx context.Context, prefix, retina string, output io.Writer) error {
+	for _, query := range expectedRegistry(retina) {
 		captured, err := r.queryRegistry(ctx, prefix, query.key, query.name, output)
 		if err != nil {
 			return fmt.Errorf("验证 Wine 注册表设置 %s：%w", query.name, err)
@@ -394,7 +503,7 @@ func (r Runtime) queryRegistry(ctx context.Context, prefix, key, name string, ou
 	// Wine services can inherit stdout beyond reg.exe's lifetime. A real file
 	// avoids an exec copy pipe whose EOF would depend on those services exiting.
 	cmd := exec.CommandContext(ctx, filepath.Join(r.Root, "bin", "wine"), "reg.exe", "query", key, "/v", name)
-	cmd.Env, cmd.Stdout, cmd.Stderr = r.environment(prefix), captured, output
+	cmd.Env, cmd.Stdout, cmd.Stderr = r.baseEnvironment(prefix, wineDebugChannels), captured, output
 	runErr := cmd.Run()
 	data, readErr := os.ReadFile(captured.Name())
 	var outputErr error
@@ -440,26 +549,26 @@ func CheckPrefixIdle(prefix string) error {
 }
 
 // Command deliberately leaves the game's lifetime independent of the launcher.
-func (r Runtime) Command(prefix, executable string, args []string, output io.Writer) *exec.Cmd {
-	return r.CommandWithEnv(prefix, executable, args, nil, output)
+func (r Runtime) Command(prefix, executable string, args []string, opts LaunchOptions, output io.Writer) (*exec.Cmd, error) {
+	return r.CommandWithEnv(prefix, executable, args, nil, opts, output)
 }
 
 // CommandWithEnv builds a detached Wine command with scrubbed baseline
 // environment plus caller-supplied overrides (used by Scripting Mode for IPC).
-func (r Runtime) CommandWithEnv(prefix, executable string, args, extraEnv []string, output io.Writer) *exec.Cmd {
-	cmd := exec.Command(filepath.Join(r.Root, "bin", "wine"), append([]string{executable}, args...)...)
-	env := r.environment(prefix)
-	if len(extraEnv) > 0 {
-		env = append(env, extraEnv...)
+func (r Runtime) CommandWithEnv(prefix, executable string, args, extraEnv []string, opts LaunchOptions, output io.Writer) (*exec.Cmd, error) {
+	env, err := r.environment(prefix, opts)
+	if err != nil {
+		return nil, err
 	}
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = filepath.Dir(executable), env, output, output
-	return cmd
+	cmd := exec.Command(filepath.Join(r.Root, "bin", "wine"), append([]string{executable}, args...)...)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = filepath.Dir(executable), append(env, extraEnv...), output, output
+	return cmd, nil
 }
 
 // Wait waits for every process in this prefix without terminating any process.
 func (r Runtime) Wait(ctx context.Context, prefix string, output io.Writer) error {
 	cmd := exec.CommandContext(ctx, filepath.Join(r.Root, "bin", "wineserver"), "-w")
-	cmd.Env, cmd.Stdout, cmd.Stderr = r.environment(prefix), output, output
+	cmd.Env, cmd.Stdout, cmd.Stderr = r.baseEnvironment(prefix, wineDebugChannels), output, output
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("等待 Wine 容器进程退出：%w", err)
 	}

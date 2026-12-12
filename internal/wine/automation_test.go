@@ -76,21 +76,32 @@ func writeFakeRuntime(t *testing.T, root, id string, withIPC bool) string {
 func TestEnvironmentScrubsInheritedAutomationVars(t *testing.T) {
 	t.Setenv("FINEWINE_AUTOMATION_DIR", "/tmp/leaked")
 	t.Setenv("FINEWINE_AUTOMATION_EXES", "Endfield.exe")
+	t.Setenv("FINEWINE_PREFILL_DIAGNOSTICS", "1")
 
 	rt := Runtime{Root: "/tmp/runtime-r5", id: "finewine-26.3-1.2.5-r5"}
-	normalCmd := rt.Command("/tmp/prefix", "/tmp/game/Endfield.exe", []string{"-force-vulkan"}, nil)
+	opts := LaunchOptions{Backend: "vulkan", WineDebug: true}
+	normalCmd, err := rt.Command("/tmp/prefix", "/tmp/game/Endfield.exe", []string{"-force-vulkan"}, opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, kv := range normalCmd.Env {
-		if strings.HasPrefix(kv, "FINEWINE_AUTOMATION_") {
+		if strings.HasPrefix(kv, "FINEWINE_") {
 			t.Fatalf("normal Command leaked automation env: %s", kv)
 		}
 	}
 
-	scriptCmd := rt.CommandWithEnv("/tmp/prefix", "/tmp/game/Endfield.exe", nil, []string{
+	scriptCmd, err := rt.CommandWithEnv("/tmp/prefix", "/tmp/game/Endfield.exe", nil, []string{
 		"FINEWINE_AUTOMATION_DIR=/tmp/fw-501",
 		"FINEWINE_AUTOMATION_EXES=Endfield.exe",
-	}, nil)
+	}, opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	foundDir, foundExes := false, false
 	for _, kv := range scriptCmd.Env {
+		if kv == "FINEWINE_AUTOMATION_DIR=/tmp/leaked" || strings.HasPrefix(kv, "FINEWINE_PREFILL_") {
+			t.Fatalf("CommandWithEnv leaked inherited env: %s", kv)
+		}
 		if kv == "FINEWINE_AUTOMATION_DIR=/tmp/fw-501" {
 			foundDir = true
 		}

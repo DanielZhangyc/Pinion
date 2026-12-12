@@ -340,7 +340,8 @@ func StartWithOptions(ctx context.Context, game download.GameID, downloadRoot st
 			return nil, err
 		}
 	}
-	if err := rt.Prepare(ctx, prefix, p.backend, logFile); err != nil {
+	wineOpts := wine.LaunchOptions{Backend: p.backend, WineDebug: true}
+	if err := rt.Prepare(ctx, prefix, wineOpts, logFile); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -398,9 +399,12 @@ func StartWithOptions(ctx context.Context, game download.GameID, downloadRoot st
 	}
 	var cmd *exec.Cmd
 	if mode == settings.LaunchModeAutomation {
-		cmd = rt.CommandWithEnv(prefix, entry, args, autoEnv, logFile)
+		cmd, err = rt.CommandWithEnv(prefix, entry, args, autoEnv, wineOpts, logFile)
 	} else {
-		cmd = rt.Command(prefix, entry, args, logFile)
+		cmd, err = rt.Command(prefix, entry, args, wineOpts, logFile)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动%s失败：%w", p.title, err)
