@@ -126,6 +126,13 @@ type App struct {
 	accentPickerOpen    bool
 	onAccentColorChange func(string)
 
+	endfieldGraphics          EndfieldGraphicsState
+	endfieldGraphicsOpen      bool
+	endfieldGraphicsBusy      bool
+	endfieldGraphicsLoadError string
+	endfieldGraphicsSaveError string
+	onChangeEndfieldGraphics  func(EndfieldGraphicsState)
+
 	// Desktop multi-level menu & intent-reveal interaction state.
 	launchMenu       desktopMenuState
 	launchCardHandle ui.Handle
@@ -161,6 +168,8 @@ func New() *App {
 		launchModes:  make(map[string]LaunchModeState),
 		runtime:      RuntimeState{Stage: "checking"},
 		launchMenu:   newDesktopMenuState(),
+
+		endfieldGraphics: DefaultEndfieldGraphicsState(),
 	}
 }
 
@@ -246,6 +255,7 @@ func (a *App) navigate(destination page) {
 func (a *App) navigateInput(destination page, keyboard bool) {
 	if destination != a.page {
 		a.launchMenu.reset()
+		a.endfieldGraphicsOpen = false
 		a.accentPickerOpen = false
 		a.prevPage = a.page
 		a.page = destination
@@ -744,7 +754,7 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 				}
 			})
 
-		cardIntent := card.Hovered() || card.FocusWithin() || a.launchMenu.open || scrollActive
+		cardIntent := card.Hovered() || card.FocusWithin() || a.launchMenu.open || a.endfieldGraphicsOpen || scrollActive
 		secondaryOpacity := a.intentOpacity(c, card, "launch-secondary-opacity", cardIntent)
 
 		card.Children(func() {
@@ -772,6 +782,14 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 						tooltip(c, message, a.channelSaveError)
 					}
 					a.runtimeDetails(c, false)
+					if a.page == endfield {
+						mounted := ui.Local(card, "graphics-errors-mounted", func() bool { return false })
+						hasError := a.endfieldGraphicsLoadError != "" || a.endfieldGraphicsSaveError != ""
+						cardRevealRow(c, card, *mounted, "graphics-error-endfield", hasError, 0, 0, false, func() {
+							a.endfieldGraphicsErrors(c)
+						})
+						*mounted = true
+					}
 					if launchReady {
 						a.launchDetails(c, secondaryOpacity)
 					} else {
@@ -800,7 +818,11 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 		})
 	})
 
-	a.renderDesktopMenu(c, "launch-options-menu", &a.launchMenu, a.launchCardHandle.Bounds(c), a.launchMenuItems())
+	cardRect := a.launchCardHandle.Bounds(c)
+	a.renderDesktopMenu(c, "launch-options-menu", &a.launchMenu, cardRect, a.launchMenuItems())
+	if a.page == endfield && a.endfieldGraphicsOpen {
+		a.endfieldGraphicsPanel(c, cardRect)
+	}
 }
 
 func (a *App) launchOptionsTrigger(c *ui.Context, opacity float32) {
@@ -808,6 +830,7 @@ func (a *App) launchOptionsTrigger(c *ui.Context, opacity float32) {
 	btn := ui.ButtonBase(c.Key("launch-options")).Bind(&a.launchMenu.triggerHandle).
 		Size(iconButtonSize, iconButtonSize).Label("更多选项").Opacity(opacity).
 		OnClick(func() {
+			a.endfieldGraphicsOpen = false
 			a.launchMenu.toggle(c.Now())
 		})
 	a.buttonFeedbackStyle(btn, t, buttonStyle{
@@ -884,6 +907,15 @@ func (a *App) launchMenuItems() []desktopMenuItem {
 				},
 			},
 		},
+	}
+
+	if a.page == endfield {
+		items = append(items, desktopMenuItem{
+			key:      "graphics",
+			label:    "图形与性能",
+			icon:     layerIcon,
+			onSelect: func() { a.endfieldGraphicsOpen = true },
+		})
 	}
 
 	if a.page == arknights {
