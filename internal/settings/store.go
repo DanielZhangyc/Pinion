@@ -139,6 +139,9 @@ func (s *Store) Save(cfg Settings) error {
 		}
 	}
 
+	if _, err := cfg.Games.EndfieldGraphics.Resolve(); err != nil {
+		return err
+	}
 	if cfg.Downloads.Directory != "" {
 		directory, err := ValidateDirectory(cfg.Downloads.Directory)
 		if err != nil {
@@ -271,6 +274,16 @@ func (s *Store) UpdateAccentColor(hex string) error {
 	}
 	return s.Update(func(prefs *Settings) error {
 		prefs.Appearance.AccentColor = normalized
+		return nil
+	})
+}
+
+func (s *Store) UpdateEndfieldGraphics(g ResolvedEndfieldGraphics) error {
+	if err := g.Validate(); err != nil {
+		return err
+	}
+	return s.Update(func(prefs *Settings) error {
+		prefs.Games.EndfieldGraphics = g.Persisted()
 		return nil
 	})
 }
