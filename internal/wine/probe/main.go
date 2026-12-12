@@ -75,7 +75,8 @@ func run() error {
 		return err
 	}
 	started := time.Now()
-	if err := runtime.Prepare(ctx, *prefix, *backend, os.Stdout); err != nil {
+	opts := wine.LaunchOptions{Backend: *backend, WineDebug: true}
+	if err := runtime.Prepare(ctx, *prefix, opts, os.Stdout); err != nil {
 		return err
 	}
 	cancel()
@@ -85,7 +86,10 @@ func run() error {
 		if !filepath.IsAbs(flag.Arg(0)) {
 			return errors.New("executable path must be absolute")
 		}
-		cmd := runtime.Command(*prefix, flag.Arg(0), flag.Args()[1:], os.Stdout)
+		cmd, err := runtime.Command(*prefix, flag.Arg(0), flag.Args()[1:], opts, os.Stdout)
+		if err != nil {
+			return err
+		}
 		if *gstDebug != "" {
 			cmd.Env = append(cmd.Env, "GST_DEBUG="+*gstDebug, "GST_DEBUG_NO_COLOR=1")
 		}
