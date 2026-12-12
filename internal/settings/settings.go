@@ -91,8 +91,8 @@ type ResolvedEndfieldGraphics struct {
 
 func DefaultEndfieldGraphics() ResolvedEndfieldGraphics {
 	return ResolvedEndfieldGraphics{
-		Backend:    EndfieldBackendDXMT,
-		FrameCap:   EndfieldFrameCap120,
+		Backend:    EndfieldBackendVulkan,
+		FrameCap:   EndfieldFrameCapUnlimited,
 		MetalFX:    EndfieldMetalFXOff,
 		RetinaMode: true,
 	}

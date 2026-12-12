@@ -77,9 +77,6 @@ func TestEndfieldGraphics(t *testing.T) {
 			if v.Focused(graphicsReset) {
 				t.Fatal("default reset took focus")
 			}
-			want := defaults
-			want.Backend = "vulkan"
-			click("Vulkan", want)
 			panel, card := graphicsRect(t, v, graphicsPanel), graphicsRect(t, v, "游戏启动卡片")
 			if panel.Y+panel.H > card.Y-8 {
 				t.Fatalf("panel %+v overlaps MAA card %+v", panel, card)
@@ -87,9 +84,13 @@ func TestEndfieldGraphics(t *testing.T) {
 			graphicsRect(t, v, "仅在使用 DX11 (DXMT) 时生效")
 			click("60 FPS")
 			click("空间超分")
+			want := defaults
+			want.Backend = "dxmt"
+			click("DX11 (DXMT)", want)
 			click(graphicsReset, defaults)
 			for _, edit := range []func(*EndfieldGraphicsState){
-				func(s *EndfieldGraphicsState) { s.FrameCap = 0 },
+				func(s *EndfieldGraphicsState) { s.Backend = "dxmt" },
+				func(s *EndfieldGraphicsState) { s.FrameCap = 120 },
 				func(s *EndfieldGraphicsState) { s.MetalFX = "spatial" },
 				func(s *EndfieldGraphicsState) { s.RetinaMode = false },
 				func(s *EndfieldGraphicsState) { s.MetalHUD = true },
@@ -101,6 +102,8 @@ func TestEndfieldGraphics(t *testing.T) {
 				click(graphicsReset, defaults)
 			}
 			want = defaults
+			want.Backend = "dxmt"
+			click("DX11 (DXMT)", want)
 			want.FrameCap = 60
 			click("60 FPS", want)
 			want.MetalFX = "nvext"
@@ -114,7 +117,7 @@ func TestEndfieldGraphics(t *testing.T) {
 			scroll(-500)
 			a.SetEndfieldGraphics(want, true, nil)
 			v.Frame()
-			for _, label := range []string{graphicsReset, "Vulkan", "120 FPS", "空间超分"} {
+			for _, label := range []string{graphicsReset, "Vulkan（推荐）", "120 FPS", "空间超分"} {
 				click(label)
 			}
 			scroll(500)

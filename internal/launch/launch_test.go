@@ -28,12 +28,12 @@ func TestEndfieldLaunchGraphics(t *testing.T) {
 	}{
 		{
 			nil,
-			wine.LaunchOptions{Backend: "dxmt", FrameCap: 120, MetalFX: "off", RetinaMode: new(true)},
-			"DXMT / D3D11", "-force-d3d11",
-			"backend=dxmt arg=-force-d3d11 frame_cap=120 metalfx=off retina=y metal_hud=false winedebug=-all",
+			wine.LaunchOptions{Backend: "vulkan", FrameCap: 0, MetalFX: "off", RetinaMode: new(true)},
+			"Vulkan", "-force-vulkan",
+			"backend=vulkan arg=-force-vulkan frame_cap=0 metalfx=off retina=y metal_hud=false winedebug=-all",
 		},
 		{
-			&settings.EndfieldGraphics{FrameCap: new(0), MetalFX: "spatial", RetinaMode: new(false), MetalHUD: true, WineDebug: true},
+			&settings.EndfieldGraphics{Backend: "dxmt", FrameCap: new(0), MetalFX: "spatial", RetinaMode: new(false), MetalHUD: true, WineDebug: true},
 			wine.LaunchOptions{Backend: "dxmt", FrameCap: 0, MetalFX: "spatial", RetinaMode: new(false), MetalHUD: true, WineDebug: true},
 			"DXMT / D3D11", "-force-d3d11",
 			"backend=dxmt arg=-force-d3d11 frame_cap=0 metalfx=spatial retina=n metal_hud=true winedebug=err+all,fixme-all",
@@ -79,7 +79,7 @@ func TestOptionsFromSettingsFreezesEndfieldGraphics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.Backend, *g.FrameCap, *g.RetinaMode = "vulkan", 0, false
+	g.Backend, *g.FrameCap, *g.RetinaMode = "dxmt", 120, false
 	if !reflect.DeepEqual(opts.EndfieldGraphics, settings.DefaultEndfieldGraphics().Persisted()) {
 		t.Fatalf("later edits changed launch options: %+v", opts.EndfieldGraphics)
 	}

@@ -91,7 +91,7 @@ func TestSaveAndLoad(t *testing.T) {
 }
 
 func TestEndfieldGraphicsDefaultsAndMigration(t *testing.T) {
-	want := ResolvedEndfieldGraphics{Backend: "dxmt", FrameCap: 120, MetalFX: "off", RetinaMode: true}
+	want := ResolvedEndfieldGraphics{Backend: "vulkan", FrameCap: 0, MetalFX: "off", RetinaMode: true}
 	for _, tc := range []struct{ data, backup string }{
 		{"", ""},
 		{`{"download_directory":"/legacy"}`, ".v0.bak"},

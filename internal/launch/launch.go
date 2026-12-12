@@ -58,7 +58,7 @@ func profile(game download.GameID) (gameProfile, error) {
 		// A separate prefix keeps Bilibili account data apart from the official client.
 		return gameProfile{game, "明日方舟（B 服）", "Arknights.exe", "ArknightsBilibili", "dxmt", "DXMT / D3D11", "-force-d3d11", ArknightsRegistryKey}, nil
 	case download.Endfield:
-		return gameProfile{game, "明日方舟：终末地", "Endfield.exe", "Endfield", "dxmt", "DXMT / D3D11", "-force-d3d11", EndfieldRegistryKey}, nil
+		return gameProfile{game, "明日方舟：终末地", "Endfield.exe", "Endfield", "vulkan", "Vulkan", "-force-vulkan", EndfieldRegistryKey}, nil
 	default:
 		return gameProfile{}, fmt.Errorf("不支持启动的游戏：%q", game)
 	}
@@ -101,8 +101,8 @@ func resolveLaunchConfig(game download.GameID, opts Options) (gameProfile, wine.
 		return gameProfile{}, wine.LaunchOptions{}, err
 	}
 	p.backend = graphics.Backend
-	if p.backend == settings.EndfieldBackendVulkan {
-		p.graphics, p.argument = "Vulkan", "-force-vulkan"
+	if p.backend == settings.EndfieldBackendDXMT {
+		p.graphics, p.argument = "DXMT / D3D11", "-force-d3d11"
 	}
 	wineOpts := wine.LaunchOptions{
 		Backend:    graphics.Backend,
@@ -182,7 +182,7 @@ func StartArknights(ctx context.Context, downloadRoot string, logReady func(stri
 	return Start(ctx, download.Arknights, downloadRoot, logReady)
 }
 
-// StartEndfield uses Normal Play and recommended DXMT defaults. To honor saved
+// StartEndfield uses Normal Play and recommended Vulkan defaults. To honor saved
 // preferences, pass the result of OptionsFromSettings to StartWithOptions.
 func StartEndfield(ctx context.Context, downloadRoot string, logReady func(string)) (*Session, error) {
 	return Start(ctx, download.Endfield, downloadRoot, logReady)
@@ -277,7 +277,7 @@ func lockIdleGame(p gameProfile, downloadRoot string) (*os.File, error) {
 	return lock, nil
 }
 
-// Start uses Normal Play and recommended DXMT defaults. To honor saved
+// Start uses Normal Play and recommended defaults. To honor saved
 // preferences, pass the result of OptionsFromSettings to StartWithOptions.
 func Start(ctx context.Context, game download.GameID, downloadRoot string, logReady func(string)) (*Session, error) {
 	return StartWithOptions(ctx, game, downloadRoot, Options{Mode: settings.LaunchModeNormal}, logReady)

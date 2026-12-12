@@ -83,8 +83,8 @@ Three approaches were evaluated for Wine + Unity windowing:
       "scripting_resolution": "1920x1080"
     },
     "endfield_graphics": {
-      "backend": "dxmt",
-      "frame_cap": 120,
+      "backend": "vulkan",
+      "frame_cap": 0,
       "metalfx": "off",
       "retina_mode": true
     }

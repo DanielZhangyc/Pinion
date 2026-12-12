@@ -16,13 +16,13 @@ type EndfieldGraphicsState struct {
 }
 
 var (
-	endfieldBackends  = []string{"dxmt", "vulkan"}
-	endfieldFrameCaps = []int{120, 60, 0}
+	endfieldBackends  = []string{"vulkan", "dxmt"}
+	endfieldFrameCaps = []int{0, 120, 60}
 	endfieldMetalFX   = []string{"off", "spatial", "nvext"}
 )
 
 func DefaultEndfieldGraphicsState() EndfieldGraphicsState {
-	return EndfieldGraphicsState{Backend: "dxmt", FrameCap: 120, MetalFX: "off", RetinaMode: true}
+	return EndfieldGraphicsState{Backend: "vulkan", FrameCap: 0, MetalFX: "off", RetinaMode: true}
 }
 
 func (a *App) SetEndfieldGraphics(state EndfieldGraphicsState, busy bool, loadErr error) {
@@ -134,13 +134,13 @@ func (a *App) endfieldGraphicsControls(c *ui.Context) {
 		})
 	}
 	segment("backend", "图形后端", slices.Index(endfieldBackends, next.Backend), busy, []segmentedOption{
-		{key: "dxmt", label: "DX11 (DXMT · 推荐)"},
-		{key: "vulkan", label: "Vulkan"},
+		{key: "vulkan", label: "Vulkan（推荐）"},
+		{key: "dxmt", label: "DX11 (DXMT)"},
 	}, func(i int) { next.Backend = endfieldBackends[i] })
 	segment("frame-cap", "帧率上限", slices.Index(endfieldFrameCaps, next.FrameCap), busy || vulkan, []segmentedOption{
+		{key: "unlimited", label: "不限"},
 		{key: "120", label: "120 FPS"},
 		{key: "60", label: "60 FPS"},
-		{key: "unlimited", label: "不限"},
 	}, func(i int) { next.FrameCap = endfieldFrameCaps[i] })
 	segment("metalfx", "MetalFX 超分", slices.Index(endfieldMetalFX, next.MetalFX), busy || vulkan, []segmentedOption{
 		{key: "off", label: "关闭"},

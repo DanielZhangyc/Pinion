@@ -249,7 +249,7 @@ func TestGraphicsSaveLatestOffline(t *testing.T) {
 	}
 	state := app.DefaultEndfieldGraphicsState()
 	old := d.stageGraphics(state)
-	state.Backend, state.FrameCap, state.RetinaMode = "vulkan", 0, false
+	state.Backend, state.FrameCap, state.RetinaMode = "dxmt", 120, false
 	latest := d.stageGraphics(state)
 	for _, req := range []*graphicsSave{latest, old} {
 		if err := d.saveGraphics(req); err != nil {
@@ -290,12 +290,13 @@ func TestPanelAndDirectoryPreserveJSONWineDebug(t *testing.T) {
 	}
 	click("更多选项")
 	click("图形与性能")
+	save("DX11 (DXMT)")
 	save("60 FPS")
 	prefs, err := d.store.Load()
-	if err != nil || *prefs.Games.EndfieldGraphics.FrameCap != 60 || prefs.Games.EndfieldGraphics.WineDebug {
+	if err != nil || prefs.Games.EndfieldGraphics.Backend != "dxmt" || *prefs.Games.EndfieldGraphics.FrameCap != 60 || prefs.Games.EndfieldGraphics.WineDebug {
 		t.Fatalf("initial panel save = %+v, %v", prefs.Games.EndfieldGraphics, err)
 	}
-	const edited = `{"schema_version":2,"games":{"endfield_graphics":{"frame_cap":60,"metalfx":"spatial","wine_debug":true}}}`
+	const edited = `{"schema_version":2,"games":{"endfield_graphics":{"backend":"dxmt","frame_cap":60,"metalfx":"spatial","wine_debug":true}}}`
 	if err := os.WriteFile(path, []byte(edited), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +307,7 @@ func TestPanelAndDirectoryPreserveJSONWineDebug(t *testing.T) {
 	}
 	d.directorySaved(saved)
 	prefs, err = d.store.Load()
-	raw := &settings.EndfieldGraphics{FrameCap: new(60), MetalFX: "spatial", WineDebug: true}
+	raw := &settings.EndfieldGraphics{Backend: "dxmt", FrameCap: new(60), MetalFX: "spatial", WineDebug: true}
 	if err != nil || prefs.Downloads.Directory != dir || !reflect.DeepEqual(prefs.Games.EndfieldGraphics, raw) {
 		t.Errorf("directory change overwrote JSON edits: %+v, %v", prefs.Games.EndfieldGraphics, err)
 	}
@@ -316,7 +317,7 @@ func TestPanelAndDirectoryPreserveJSONWineDebug(t *testing.T) {
 		want := settings.DefaultEndfieldGraphics()
 		want.WineDebug = true
 		if label != "恢复推荐默认" {
-			want.FrameCap, want.MetalHUD = 60, true
+			want.Backend, want.FrameCap, want.MetalHUD = "dxmt", 60, true
 		}
 		if err != nil || !reflect.DeepEqual(prefs.Games.EndfieldGraphics, want.Persisted()) {
 			t.Errorf("%s saved %+v, %v", label, prefs.Games.EndfieldGraphics, err)
@@ -358,7 +359,7 @@ func TestDirectorySavesPendingGraphicsWithDiskWineDebug(t *testing.T) {
 }
 
 func TestGraphicsInvalidEnumRepair(t *testing.T) {
-	for _, action := range []string{"Vulkan", "恢复推荐默认"} {
+	for _, action := range []string{"DX11 (DXMT)", "恢复推荐默认"} {
 		t.Run(action, func(t *testing.T) { checkGraphicsRepair(t, action) })
 	}
 }
@@ -377,7 +378,7 @@ func checkGraphicsRepair(t *testing.T, action string) {
 	}
 	prefs, err := d.loadSettings()
 	d.applyLoadedSettings(nil, nil, prefs, err)
-	want := app.EndfieldGraphicsState{Backend: "dxmt", FrameCap: 60, MetalFX: "spatial", RetinaMode: false, MetalHUD: true, WineDebug: true}
+	want := app.EndfieldGraphicsState{Backend: "vulkan", FrameCap: 60, MetalFX: "spatial", RetinaMode: false, MetalHUD: true, WineDebug: true}
 	if err != nil || d.screen.EndfieldGraphics() != want || d.screen.AccentColor() != "#1f7a5a" {
 		t.Fatalf("restore: %+v, %v", d.screen.EndfieldGraphics(), err)
 	}
@@ -421,8 +422,8 @@ func checkGraphicsRepair(t *testing.T, action string) {
 	if err := d.saveGraphics(d.graphics.Load()); err != nil {
 		t.Fatal(err)
 	}
-	if action == "Vulkan" {
-		want.Backend = "vulkan"
+	if action == "DX11 (DXMT)" {
+		want.Backend = "dxmt"
 	} else {
 		want = app.DefaultEndfieldGraphicsState()
 		want.WineDebug = true
@@ -454,12 +455,12 @@ func TestGraphicsDirectoryRecovery(t *testing.T) {
 			var req *graphicsSave
 			if edited {
 				d.screen.OnChangeEndfieldGraphics(func(state app.EndfieldGraphicsState) { req = d.stageGraphics(state) })
-				for _, label := range []string{"更多选项", "图形与性能", "Vulkan"} {
+				for _, label := range []string{"更多选项", "图形与性能", "DX11 (DXMT)"} {
 					if err := v.Click(label); err != nil {
 						t.Fatal(err)
 					}
 				}
-				want.Backend = "vulkan"
+				want.Backend = "dxmt"
 				if req == nil {
 					t.Fatal("missing graphics selection")
 				}

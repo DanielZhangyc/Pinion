@@ -75,7 +75,7 @@ Pinion 提供 **MAA 模式**，可在启动游戏时自动启用 FineWine 后台
 | 游戏 | 图形路径 |
 | --- | --- |
 | 明日方舟（官服 / B 服） | D3D11 → DXMT → Metal |
-| 明日方舟：终末地 | D3D11 → DXMT → Metal（默认，可在终末地启动菜单切换为 Vulkan → MoltenVK → Metal） |
+| 明日方舟：终末地 | Vulkan → MoltenVK → Metal（默认，可在终末地启动菜单切换为 D3D11 → DXMT → Metal） |
 
 ## 常见问题
 
