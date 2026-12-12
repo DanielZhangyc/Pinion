@@ -100,14 +100,18 @@ func (a *App) endfieldGraphicsPanel(c *ui.Context, card ui.Rect) {
 	const enterDuration = 200 * time.Millisecond
 	entered := ui.Local(panel, "entered", func() bool { return false })
 	transition := ui.ElementTransition{Duration: reduceMotionFadeDuration, Ease: ui.EaseInOut, Colors: true, Enter: &ui.Motion{}}
-	if !*entered && !c.Preferences().ReduceMotion {
+	reduced := c.Preferences().ReduceMotion
+	if !*entered && !reduced {
 		panel.Jump("lift", space1)
 		transition.Duration = enterDuration
 		transition.Ease = drawerEase
 	}
 	*entered = true
 	offset := panel.AnimateWith("lift", 0, enterDuration, drawerEase)
-	transition.Exit = &ui.Motion{Y: space1 - offset}
+	transition.Exit = &ui.Motion{}
+	if !reduced {
+		transition.Exit.Y = space1 - offset
+	}
 	panel.Translate(0, offset).Transition(transition)
 	if panel.OverlayShortcut(0, ui.KeyEscape) || panel.PressedOutside() {
 		a.endfieldGraphicsOpen = false

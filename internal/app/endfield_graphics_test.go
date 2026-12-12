@@ -244,6 +244,17 @@ func TestEndfieldGraphicsMotion(t *testing.T) {
 			v.Key(0, ui.KeyEscape)
 			v.Advance(64 * time.Millisecond)
 			leaving := rectPixels(v, title)
+			// Exit copies have no hit box. Locate the first row of title ink
+			// relative to each frame's contrast so fading does not count as motion.
+			titleTop := func(pixels []byte) int {
+				threshold := (int(slices.Min(pixels)) + int(slices.Max(pixels))) / 2
+				first := slices.IndexFunc(pixels, func(b byte) bool { return int(b) < threshold })
+				return first / (4 * int(title.W))
+			}
+			from, to := titleTop(visible), titleTop(leaving)
+			if (reduced && from != to) || (!reduced && to <= from) {
+				t.Fatalf("unexpected exit motion: title row %d to %d, reduced=%t", from, to, reduced)
+			}
 			v.Advance(110 * time.Millisecond)
 			if bytes.Equal(visible, leaving) || bytes.Equal(leaving, rectPixels(v, title)) || v.HasText(graphicsPanel) {
 				t.Fatal("Escape did not leave a fading, non-interactive panel")
