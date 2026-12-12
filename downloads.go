@@ -51,8 +51,19 @@ type accentSave struct {
 	hex string
 }
 
+// The worker records the merged values under d.saving before notifying the UI.
 type graphicsSave struct {
-	graphics settings.ResolvedEndfieldGraphics
+	graphics  settings.ResolvedEndfieldGraphics
+	persisted bool
+}
+
+// Only the JSON file controls WineDebug. Merge it inside the store transaction.
+func (req *graphicsSave) panelGraphics(prefs *settings.Settings) settings.ResolvedEndfieldGraphics {
+	next := req.graphics
+	if current := prefs.Games.EndfieldGraphics; current != nil {
+		next.WineDebug = current.WineDebug
+	}
+	return next
 }
 
 type directorySave struct {
@@ -300,6 +311,7 @@ func (d *downloads) saveDirectory(directory string) (*directorySave, error) {
 	d.saving.Lock()
 	defer d.saving.Unlock()
 	saved := &directorySave{}
+	var graphicsReq *graphicsSave
 	err := d.store.UpdateOrRecover(func(prefs *settings.Settings, loadErr error) error {
 		saved.recovered = loadErr != nil
 		prefs.Downloads.Directory = directory
@@ -310,9 +322,14 @@ func (d *downloads) saveDirectory(directory string) (*directorySave, error) {
 		if accentReq := d.accent.Load(); accentReq != nil {
 			prefs.Appearance.AccentColor = accentReq.hex
 		}
-		saved.graphics = d.graphics.Load()
-		if saved.graphics != nil {
-			prefs.Games.EndfieldGraphics = saved.graphics.graphics.Persisted()
+		graphicsReq = d.graphics.Load()
+		if graphicsReq != nil && (saved.recovered || !graphicsReq.persisted) {
+			next := graphicsReq.panelGraphics(prefs)
+			if err := next.Validate(); err != nil {
+				return err
+			}
+			prefs.Games.EndfieldGraphics = next.Persisted()
+			saved.graphics = &graphicsSave{graphics: next, persisted: true}
 		}
 		return nil
 	})
@@ -324,9 +341,8 @@ func (d *downloads) saveDirectory(directory string) (*directorySave, error) {
 		saved.channel = new(*req)
 		d.channel.CompareAndSwap(req, saved.channel)
 	}
-	if req := saved.graphics; req != nil {
-		saved.graphics = new(*req)
-		d.graphics.CompareAndSwap(req, saved.graphics)
+	if saved.graphics != nil {
+		d.graphics.CompareAndSwap(graphicsReq, saved.graphics)
 	}
 	return saved, nil
 }
@@ -364,10 +380,22 @@ func (d *downloads) changeEndfieldGraphics(state app.EndfieldGraphicsState) {
 func (d *downloads) saveGraphics(req *graphicsSave) error {
 	d.saving.Lock()
 	defer d.saving.Unlock()
-	if d.graphics.Load() != req {
+	if d.graphics.Load() != req || req.persisted {
 		return nil
 	}
-	return d.store.UpdateEndfieldGraphics(req.graphics)
+	if err := req.graphics.Validate(); err != nil {
+		return err
+	}
+	var next settings.ResolvedEndfieldGraphics
+	if err := d.store.Update(func(prefs *settings.Settings) error {
+		next = req.panelGraphics(prefs)
+		prefs.Games.EndfieldGraphics = next.Persisted()
+		return nil
+	}); err != nil {
+		return err
+	}
+	req.graphics, req.persisted = next, true
+	return nil
 }
 
 func (d *downloads) graphicsSaved(req *graphicsSave, err error) {
@@ -379,6 +407,9 @@ func (d *downloads) graphicsSaved(req *graphicsSave, err error) {
 		if formatted, ok := formatUnsupportedVersionError(err); ok {
 			err = formatted
 		}
+	} else {
+		d.activeGraphics = req.graphics.Persisted()
+		d.screen.SetEndfieldGraphics(app.EndfieldGraphicsState(req.graphics), false, nil)
 	}
 	d.screen.SetEndfieldGraphicsSaveError(err)
 }

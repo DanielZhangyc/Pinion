@@ -112,7 +112,8 @@ Three approaches were evaluated for Wine + Unity windowing:
 
 ### Validation Rules (Fail-Fast Before Touching Runtime or Registry)
 
-- **`games.endfield_graphics`** applies to both Endfield modes. Invalid graphics values block Endfield launch only. DXMT supports frame caps of `0` (unlimited), `60` or `120` and MetalFX modes `off`, `spatial` or `nvext`. Vulkan ignores these DXMT options. The `Options` line in `wine.log` records the effective values for each launch.
+- **`games.endfield_graphics`** applies to both Endfield modes. Unsupported backend or MetalFX names and out-of-range integer frame caps block only Endfield launches. Arknights and downloads remain available. Malformed JSON or a wrong field type, such as the string `"60"` for `frame_cap`, prevents the entire `settings.json` file from decoding.
+  - DXMT supports frame caps of `0` (unlimited), `60` or `120` and MetalFX modes `off`, `spatial` or `nvext`. Vulkan ignores these DXMT options. The `Options` line in `wine.log` records the effective values for each launch.
 - **`games.arknights_channel`**: Must be `""`, `"arknights"`, or `"arknights-bilibili"` (coerced to `""` only during `v0 -> v1` migration; strictly rejected in `v1` and `v2`).
 - **`launch_mode`**: Must be `""` (defaults to `"normal"`), `"normal"`, or `"automation"`. Invalid values return explicit validation errors rather than silently enabling automation.
 - **`scripting_resolution`**: Supported presets: `1280x720` (default), `1920x1080`, `2560x1440` (or any custom `<W>x<H>` satisfying `W >= 1280`, `H >= 720`, `W > H`, `|W/H - 16/9| / (16/9) <= 0.02`, AND exact scaled-width parity `round(720 * W / H) == 1280`). Non-16:9 (`1600x1000`, `800x600`), portrait (`720x1280`), sub-720p, and drift resolutions (`1360x768`, where `round(720*1360/768) == 1275 != 1280`) are rejected before modifying `user.reg` or generating CLI args.

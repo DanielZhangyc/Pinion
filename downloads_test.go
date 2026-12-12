@@ -262,6 +262,101 @@ func TestGraphicsSaveLatestOffline(t *testing.T) {
 	}
 }
 
+func TestPanelAndDirectoryPreserveJSONWineDebug(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	d := &downloads{screen: app.New(), store: settings.New(path)}
+	var req *graphicsSave
+	d.screen.OnChangeEndfieldGraphics(func(state app.EndfieldGraphicsState) { req = d.stageGraphics(state) })
+	view := ui.NewTester(d.screen.View, 1080, 700)
+	click := func(label string) {
+		t.Helper()
+		if err := view.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		view.Frame()
+	}
+	save := func(label string) {
+		t.Helper()
+		req = nil
+		click(label)
+		if req == nil {
+			t.Fatalf("%s did not stage a change", label)
+		}
+		if err := d.saveGraphics(req); err != nil {
+			t.Fatal(err)
+		}
+		d.graphicsSaved(req, nil)
+		view.Frame()
+	}
+	click("更多选项")
+	click("图形与性能")
+	save("60 FPS")
+	prefs, err := d.store.Load()
+	if err != nil || *prefs.Games.EndfieldGraphics.FrameCap != 60 || prefs.Games.EndfieldGraphics.WineDebug {
+		t.Fatalf("initial panel save = %+v, %v", prefs.Games.EndfieldGraphics, err)
+	}
+	const edited = `{"schema_version":2,"games":{"endfield_graphics":{"frame_cap":60,"metalfx":"spatial","wine_debug":true}}}`
+	if err := os.WriteFile(path, []byte(edited), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	saved, err := d.saveDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.directorySaved(saved)
+	prefs, err = d.store.Load()
+	raw := &settings.EndfieldGraphics{FrameCap: new(60), MetalFX: "spatial", WineDebug: true}
+	if err != nil || prefs.Downloads.Directory != dir || !reflect.DeepEqual(prefs.Games.EndfieldGraphics, raw) {
+		t.Errorf("directory change overwrote JSON edits: %+v, %v", prefs.Games.EndfieldGraphics, err)
+	}
+	for _, label := range []string{"Metal 性能浮层（HUD）", "恢复推荐默认"} {
+		save(label)
+		prefs, err = d.store.Load()
+		want := settings.DefaultEndfieldGraphics()
+		want.WineDebug = true
+		if label != "恢复推荐默认" {
+			want.FrameCap, want.MetalHUD = 60, true
+		}
+		if err != nil || !reflect.DeepEqual(prefs.Games.EndfieldGraphics, want.Persisted()) {
+			t.Errorf("%s saved %+v, %v", label, prefs.Games.EndfieldGraphics, err)
+		}
+		if snapshot, ok := d.graphicsSnapshot(); !ok || !snapshot.WineDebug {
+			t.Errorf("%s lost wine_debug in launch snapshot", label)
+		}
+	}
+}
+
+func TestDirectorySavesPendingGraphicsWithDiskWineDebug(t *testing.T) {
+	d := &downloads{screen: app.New(), store: settings.New(filepath.Join(t.TempDir(), "settings.json"))}
+	state := app.DefaultEndfieldGraphicsState()
+	state.FrameCap = 60
+	pending := d.stageGraphics(state)
+	disk := settings.DefaultEndfieldGraphics()
+	disk.WineDebug = true
+	if err := d.store.UpdateEndfieldGraphics(disk); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := d.saveDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.directorySaved(saved)
+	if err := d.saveGraphics(pending); err != nil {
+		t.Fatal(err)
+	}
+	d.graphicsSaved(pending, nil)
+	want := settings.ResolvedEndfieldGraphics(state)
+	want.WineDebug = true
+	prefs, err := d.store.Load()
+	if err != nil || !reflect.DeepEqual(prefs.Games.EndfieldGraphics, want.Persisted()) {
+		t.Fatalf("directory saved %+v, %v", prefs.Games.EndfieldGraphics, err)
+	}
+	if snapshot, ok := d.graphicsSnapshot(); !ok || !reflect.DeepEqual(snapshot, want.Persisted()) {
+		t.Fatalf("pending launch snapshot = %+v", snapshot)
+	}
+}
+
 func TestGraphicsInvalidEnumRepair(t *testing.T) {
 	for _, action := range []string{"Vulkan", "恢复推荐默认"} {
 		t.Run(action, func(t *testing.T) { checkGraphicsRepair(t, action) })
