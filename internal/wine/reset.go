@@ -43,7 +43,7 @@ func damage(kind, id string, info, current os.FileInfo, reason error) error {
 	return &RuntimeDamageError{Kind: kind, TargetID: id, Dev: int64(stat.Dev), Ino: uint64(stat.Ino), Reason: reason, current: current}
 }
 
-func inspectCurrent(ctx context.Context, root string) (Runtime, error) {
+func inspectCurrent(ctx context.Context, root, upgradeID string) (Runtime, error) {
 	current := filepath.Join(root, "current")
 	entry, err := os.Lstat(current)
 	if err != nil {
@@ -86,6 +86,13 @@ func inspectCurrent(ctx context.Context, root string) (Runtime, error) {
 		return Runtime{}, damage(DamageCurrent, "current", entry, entry, os.ErrInvalid)
 	}
 	if err := checkCompatibility(ctx, root, rt); err != nil {
+		if errors.Is(err, errFileDigestMismatch) {
+			return Runtime{}, damage(DamageCurrent, name, info, entry, err)
+		}
+		// Provision needs the old path for cleanup, but will never reuse it on an upgrade.
+		if errors.Is(err, ErrRuntimeIncompatible) && compareNatural(upgradeID, rt.ID()) > 0 {
+			return rt, nil
+		}
 		return Runtime{}, err
 	}
 	return rt, nil
@@ -173,7 +180,7 @@ func (options ProvisionOptions) reset(ctx context.Context, prior *RuntimeDamageE
 	}
 	var current, version *RuntimeDamageError
 	if prior.Kind == DamageCurrent {
-		_, err = inspectCurrent(ctx, root)
+		_, err = inspectCurrent(ctx, root, "")
 		if err == nil {
 			return ErrProvisionBusy
 		}

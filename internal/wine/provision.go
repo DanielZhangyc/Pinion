@@ -142,11 +142,11 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	report("checking", 0, 0)
 	current := filepath.Join(root, "current")
 	if _, err := os.Lstat(current); err == nil {
-		runtime, err := inspectCurrent(ctx, root)
+		_, descriptor, descErr := options.resolveDescriptor()
+		runtime, err := inspectCurrent(ctx, root, descriptor.ID)
 		if err != nil {
 			return Runtime{}, err
 		}
-		_, descriptor, descErr := options.resolveDescriptor()
 		if descErr != nil || compareNatural(descriptor.ID, runtime.ID()) <= 0 {
 			report("ready", 1, 1)
 			return runtime, cleanupReady(root, runtime, descriptor)
@@ -220,7 +220,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	// Another process can finish between the initial read and acquiring the lock.
 	var active Runtime
 	if _, statErr := os.Lstat(current); statErr == nil {
-		active, err = inspectCurrent(ctx, root)
+		active, err = inspectCurrent(ctx, root, descriptor.ID)
 		if err != nil {
 			return Runtime{}, err
 		}

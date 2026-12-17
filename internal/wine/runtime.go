@@ -20,6 +20,7 @@ import (
 )
 
 var ErrPrefixBusy = errors.New("Wine 容器仍有运行中的进程，无法准备或升级")
+var errFileDigestMismatch = errors.New("组件 SHA-256 与安装清单不一致")
 
 type Runtime struct {
 	Root string
@@ -47,7 +48,7 @@ func Discover(ctx context.Context) (Runtime, error) {
 	if err != nil {
 		return Runtime{}, err
 	}
-	return inspectCurrent(ctx, filepath.Join(layout.Data, "Runtime"))
+	return inspectCurrent(ctx, filepath.Join(layout.Data, "Runtime"), "")
 }
 
 // Open validates an explicitly selected runtime, including staged builds used by
@@ -146,7 +147,7 @@ func verifyFile(path, expected string, executable bool) (resultErr error) {
 		return err
 	}
 	if !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), expected) {
-		return errors.New("组件 SHA-256 与安装清单不一致")
+		return errFileDigestMismatch
 	}
 	return nil
 }

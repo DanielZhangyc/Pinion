@@ -10,12 +10,10 @@ import (
 	"testing"
 )
 
-func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
-	ctx := WithAppVersion(context.Background(), "0.4.0")
-
-	// Build a bundled package for finewine-26.3-3.2.0-r1 with 0013 IPC hooks.
+func buildUpgradePackage(t *testing.T, id string) (string, PackageDescriptor) {
+	t.Helper()
 	sourceRoot := t.TempDir()
-	newSource := writeFakeRuntime(t, sourceRoot, "finewine-26.3-3.2.0-r1", true)
+	newSource := writeFakeRuntime(t, sourceRoot, id, true)
 	for _, rel := range []string{
 		"share/wine/mono/wine-mono.msi",
 		"share/wine/gecko/wine-gecko.msi",
@@ -31,10 +29,138 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 		}
 	}
 	resources := filepath.Join(t.TempDir(), "Resources", "runtime")
-	desc, err := PackageRuntime(ctx, newSource, resources, "")
+	desc, err := PackageRuntime(t.Context(), newSource, resources, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	return resources, desc
+}
+
+func TestSignedCurrentUpgradeAndRecovery(t *testing.T) {
+	key := testChannel(t)
+	ctx := WithAppVersion(t.Context(), "0.4.0")
+	next := WithAppVersion(t.Context(), "0.5.0")
+	res3, d3 := buildUpgradePackage(t, "finewine-26.3-3.3.0-r3")
+	res4, d4 := buildUpgradePackage(t, "finewine-26.3-3.3.0-r4")
+	release := func(d PackageDescriptor) ChannelRelease {
+		r := testRelease(d.ID)
+		r.Deltas = nil
+		r.Size, r.SHA256, r.ManifestSHA256, r.UnpackedSize = d.Size, d.SHA256, d.ManifestSHA256, d.UnpackedSize
+		return r
+	}
+	r3, r4 := release(d3), release(d4)
+	r3.MaxAppVersion = new("0.4.0")
+	r4.MinAppVersion = "0.5.0"
+	for _, scenario := range []string{"offline", "signed", "manifest"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "Runtime")
+			t.Setenv("PINION_DATA_ROOT", filepath.Dir(root))
+			p, err := acceptChannel(ctx, root, testEnvelope(t, key, 1, r3, r4))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cache := func(resources string, d PackageDescriptor) {
+				t.Helper()
+				data, err := os.ReadFile(filepath.Join(resources, d.Archive))
+				if err != nil {
+					t.Fatal(err)
+				}
+				dir := filepath.Join(root, ".downloads")
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, d.SHA256+".tar.gz.part"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cache(res3, d3)
+			opts := ProvisionOptions{InstallRoot: root, RemoteTarget: p.selectTarget("v0.4.0", PackageDescriptor{})}
+			rt, err := Provision(ctx, opts, nil)
+			if err != nil || rt.ID() != r3.ID {
+				t.Fatal(rt, err)
+			}
+			path := filepath.Join(rt.Root, "runtime.json")
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "manifest" {
+				receipt := filepath.Join(root, ".compat", r3.ID+".json")
+				if err := os.Chmod(receipt, 0644); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Provision(ctx, opts, nil); !errors.Is(err, os.ErrPermission) || errors.Is(err, ErrRuntimeDamaged) {
+					t.Fatalf("receipt permissions: %v", err)
+				}
+				if err := os.Chmod(receipt, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, append(original, '\n'), 0644); err != nil {
+					t.Fatal(err)
+				}
+				_, err := Provision(ctx, opts, nil)
+				var damage *RuntimeDamageError
+				if !errors.As(err, &damage) || damage.Kind != DamageCurrent || damage.TargetID != r3.ID {
+					t.Fatalf("expected S6: %v", err)
+				}
+				cache(res3, d3)
+				opts.LockIdleGames = func(context.Context) (func() error, error) { return func() error { return nil }, nil }
+				got, err := ResetAndProvision(ctx, opts, damage, nil)
+				if err != nil || got.ID() != r3.ID {
+					t.Fatal(got, err)
+				}
+				moved, err := filepath.Glob(filepath.Join(root, ".damaged-*-"+r3.ID))
+				if err != nil || len(moved) != 1 || prefixFile(t, moved[0], "runtime.json") != string(original)+"\n" || prefixFile(t, got.Root, "runtime.json") != string(original) {
+					t.Fatal(moved, err)
+				}
+				if err := os.WriteFile(receipt, []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Provision(ctx, opts, nil); !errors.Is(err, errInvalidChannel) || errors.Is(err, ErrRuntimeDamaged) {
+					t.Fatalf("invalid receipt: %v", err)
+				}
+				return
+			}
+			if _, err := Discover(next); !errors.Is(err, ErrRuntimeIncompatible) {
+				t.Fatal(err)
+			}
+			if _, err := Provision(next, opts, nil); !errors.Is(err, ErrRuntimeIncompatible) {
+				t.Fatal(err)
+			}
+			opts.RemoteTarget = nil
+			opts.ResourcesDir = res4
+			if scenario == "signed" {
+				cache(res4, d4)
+				opts.RemoteTarget = p.selectTarget("v0.5.0", PackageDescriptor{})
+			}
+			lock, err := lockInstall(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = Provision(next, opts, nil)
+			if closeErr := lock.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if !errors.Is(err, ErrProvisionBusy) {
+				t.Errorf("before install lock: %v", err)
+			}
+			got, err := Provision(next, opts, nil)
+			if err != nil || got.ID() != r4.ID {
+				t.Fatalf("under install lock: %v %v", got, err)
+			}
+			if active, err := Discover(next); err != nil || active.ID() != r4.ID {
+				t.Fatal(active, err)
+			}
+			if prefixFile(t, rt.Root, "runtime.json") != string(original) {
+				t.Fatal("old runtime changed")
+			}
+		})
+	}
+}
+
+func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
+	ctx := WithAppVersion(context.Background(), "0.4.0")
+	resources, desc := buildUpgradePackage(t, "finewine-26.3-3.2.0-r1")
 	if desc.ID != "finewine-26.3-3.2.0-r1" {
 		t.Fatalf("packaged ID = %q, want finewine-26.3-3.2.0-r1", desc.ID)
 	}

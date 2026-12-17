@@ -83,7 +83,7 @@ func discoverAutomationIn(ctx context.Context, runtimeRoot string) (Runtime, err
 		return Runtime{}, err
 	}
 	var currentID string
-	if current, err := inspectCurrent(ctx, runtimeRoot); err == nil {
+	if current, err := inspectCurrent(ctx, runtimeRoot, ""); err == nil {
 		currentID = current.ID()
 		if ok, ipcErr := current.SupportsAutomationIPC(); ipcErr == nil && ok {
 			return current, nil
