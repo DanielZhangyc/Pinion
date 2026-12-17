@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"syscall"
 	"time"
 
 	"pinion/internal/app"
 	"pinion/internal/download"
 	"pinion/internal/gamewatch"
 	"pinion/internal/launch"
+	"pinion/internal/paths"
 	"pinion/internal/settings"
 	"pinion/internal/wine"
 
@@ -43,6 +47,55 @@ var launchGames = []struct {
 	{download.Arknights, "明日方舟", "Arknights.exe"},
 	{download.ArknightsBilibili, "明日方舟（B 服）", "Arknights.exe"},
 	{download.Endfield, "明日方舟：终末地", "Endfield.exe"},
+}
+
+func lockIdleGames(ctx context.Context) (func() error, error) {
+	layout, err := paths.Resolve()
+	if err != nil {
+		return nil, err
+	}
+	var locks []*os.File
+	release := func() error {
+		var result error
+		for _, lock := range locks {
+			result = errors.Join(result, lock.Close())
+		}
+		return result
+	}
+	for _, game := range launchGames {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(err, release())
+		}
+		// Lock all launch paths before inspecting Wine, independent of unrelated game processes.
+		lock, err := os.OpenFile(filepath.Join(layout.Data, string(game.id)+"-launch.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+		if err != nil {
+			return nil, errors.Join(err, release())
+		}
+		locks = append(locks, lock)
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				return nil, errors.Join(launch.ErrAlreadyRunning, err, release())
+			}
+			return nil, errors.Join(err, release())
+		}
+	}
+	for _, name := range []string{"Arknights", "ArknightsBilibili", "Endfield"} {
+		prefix := filepath.Join(layout.Data, "Prefixes", name)
+		info, err := os.Lstat(prefix)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, errors.Join(err, release())
+		}
+		if !info.IsDir() {
+			return nil, errors.Join(os.ErrInvalid, release())
+		}
+		if err := wine.CheckPrefixIdle(prefix); err != nil {
+			return nil, errors.Join(err, release())
+		}
+	}
+	return release, nil
 }
 
 func startLaunches(window *mygo.Window, screen *app.App, store *settings.Store, onGames func(bool, error), graphicsSnapshot func() (*settings.EndfieldGraphics, bool)) (*launches, error) {

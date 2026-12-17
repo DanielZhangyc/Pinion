@@ -230,7 +230,7 @@ func (r Runtime) baseEnvironment(prefix, debug string) []string {
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		polluted := false
-		for _, family := range []string{"CX_", "WINE", "FINEWINE_", "DYLD_", "GST_", "DXVK_", "DXMT_", "VK_", "MVK_", "D3DMETAL_", "METAL_", "MTL_", "MESA_", "PROTON_", "ROSETTA_", "__GL_"} {
+		for _, family := range []string{"AWS_", "R2_", "CX_", "WINE", "FINEWINE_", "DYLD_", "GST_", "DXVK_", "DXMT_", "VK_", "MVK_", "D3DMETAL_", "METAL_", "MTL_", "MESA_", "PROTON_", "ROSETTA_", "__GL_"} {
 			if strings.HasPrefix(key, family) {
 				polluted = true
 				break
@@ -330,9 +330,45 @@ func (r Runtime) Prepare(ctx context.Context, prefix string, opts LaunchOptions,
 		configured.PendingRuntimeID != "" && (configured.Ready || !validRuntimeID(configured.PendingRuntimeID) || configured.PendingRuntimeID == configured.RuntimeID) {
 		return fmt.Errorf("Wine 容器标记或后端无效，当前为 %q，需要 %s", configured.Backend, opts.Backend)
 	}
-	if configured.PendingRuntimeID != "" && configured.PendingRuntimeID != r.id {
-		return fmt.Errorf("Wine 容器尚未完成升级至 %q，请使用该版本重试；当前为 %q", configured.PendingRuntimeID, r.id)
+	if id := configured.PendingRuntimeID; id != "" && id != r.id {
+		if err := idlePrefix(prefix); err != nil {
+			return err
+		}
+		unavailable := fmt.Errorf("Wine 容器尚未完成向 %s 的升级，且该版本运行环境已不可用；请先恢复 %s 运行环境后重试，Pinion 已保留原容器数据。", id, id)
+		if compareNatural(id, r.id) >= 0 {
+			return unavailable
+		}
+		layout, err := paths.Resolve()
+		if err != nil {
+			return err
+		}
+		root := filepath.Join(layout.Data, "Runtime")
+		dir := filepath.Join(root, id)
+		for _, path := range []string{root, dir} {
+			info, err := os.Lstat(path)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if err != nil || !info.IsDir() {
+				return unavailable
+			}
+		}
+		pending, err := Open(ctx, dir)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || pending.ID() != id {
+			return unavailable
+		}
+		if err := pending.prepareLocked(ctx, prefix, opts, output, &configured, false); err != nil {
+			return err
+		}
 	}
+	return r.prepareLocked(ctx, prefix, opts, output, &configured, newPrefix)
+}
+
+func (r Runtime) prepareLocked(ctx context.Context, prefix string, opts LaunchOptions, output io.Writer, configured *prefixProfile, newPrefix bool) error {
+	marker := filepath.Join(prefix, "gryph-prefix.json")
 	upgrading := configured.RuntimeID != r.id
 	preparing := !configured.Ready || upgrading
 	desiredRetina := opts.retina()
@@ -348,19 +384,19 @@ func (r Runtime) Prepare(ctx context.Context, prefix string, opts LaunchOptions,
 		}
 	}
 	if newPrefix {
-		if err := writeProfile(marker, configured); err != nil {
+		if err := writeProfile(marker, *configured); err != nil {
 			return err
 		}
 	} else if upgrading {
 		configured.Ready = false
 		configured.PendingRuntimeID = r.id
-		if err := writeProfile(marker, configured); err != nil {
+		if err := writeProfile(marker, *configured); err != nil {
 			return fmt.Errorf("记录 Wine 容器待升级状态：%w", err)
 		}
 	} else if !preparing && retinaChanged && !configured.RetinaPending {
 		// A partial registry write needs reconciliation even if the user reverts the option.
 		configured.RetinaPending = true
-		if err := writeProfile(marker, configured); err != nil {
+		if err := writeProfile(marker, *configured); err != nil {
 			return err
 		}
 	}
@@ -406,7 +442,7 @@ func (r Runtime) Prepare(ctx context.Context, prefix string, opts LaunchOptions,
 		configured.RuntimeID = r.id
 		configured.PendingRuntimeID = ""
 		configured.Ready = true
-		if err := writeProfile(marker, configured); err != nil {
+		if err := writeProfile(marker, *configured); err != nil {
 			return fmt.Errorf("记录 Wine 容器准备完成状态：%w", err)
 		}
 	}

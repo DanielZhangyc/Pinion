@@ -124,7 +124,11 @@ func PackageRuntime(ctx context.Context, source, output, downloadURL string) (de
 			return descriptor, errors.New("FineWine 已有安装包的版本或下载地址不同，请显式移除该输出后重新打包")
 		}
 		archivePath := filepath.Join(output, existing.Archive)
-		if err := verifyPackage(ctx, archivePath, existing, func(string, int64, int64) {}); err != nil {
+		file, err := os.Open(archivePath)
+		if err != nil {
+			return descriptor, err
+		}
+		if err := errors.Join(verifyPackage(ctx, file, existing, func(string, int64, int64) {}), file.Close()); err != nil {
 			return descriptor, err
 		}
 		packagedManifest, err := readArchivedManifest(ctx, archivePath)

@@ -17,6 +17,39 @@ import (
 	"pinion/internal/settings"
 )
 
+func TestLockIdleGames(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(paths.DataRootEnvironment, root)
+	lock, err := os.Create(filepath.Join(root, string(launchGames[2].id)+"-launch.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockIdleGames(t.Context()); !errors.Is(err, launch.ErrAlreadyRunning) {
+		t.Fatalf("third lock: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Prefixes")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	release, err := lockIdleGames(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, game := range launchGames {
+		if _, err := launch.LockForUpdate(game.id, ""); !errors.Is(err, launch.ErrAlreadyRunning) || !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Errorf("%s: %v", game.id, err)
+		}
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLaunchGraphicsSnapshot(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(paths.DataRootEnvironment, root)

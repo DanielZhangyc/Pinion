@@ -2,6 +2,9 @@ package wine
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -97,9 +100,109 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 		t.Fatalf("Provision with missing resources = (%q, %v), want reuse", noRes.ID(), err)
 	}
 
+	t.Run("cached archive and commit", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "Runtime")
+		downloads := filepath.Join(root, ".downloads")
+		if err := os.MkdirAll(downloads, 0700); err != nil {
+			t.Fatal(err)
+		}
+		pinned := desc
+		server := httptest.NewTLSServer(nil)
+		defer server.Close()
+		pinned.URL = server.URL
+		data, err := json.Marshal(pinned)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := ProvisionOptions{InstallRoot: root, ResourcesDir: t.TempDir()}
+		if err := os.WriteFile(filepath.Join(opts.ResourcesDir, PackageDescriptorName), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		part := filepath.Join(downloads, pinned.SHA256+".tar.gz.part")
+		archive, err := os.ReadFile(filepath.Join(resources, pinned.Archive))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(part, make([]byte, len(archive)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Provision(ctx, opts, nil); err == nil {
+			t.Fatal("accepted corrupt cache")
+		}
+		if _, err := os.Stat(part); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(part, archive, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cancelled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if _, err := Provision(cancelled, opts, func(p ProvisionProgress) {
+			if p.Stage == "verifying" {
+				cancel()
+			}
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(part); err != nil {
+			t.Fatal(err)
+		}
+		rt, err := Provision(ctx, opts, func(p ProvisionProgress) {
+			if p.Stage == "ready" {
+				if err := os.Remove(part); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		if !errors.Is(err, os.ErrNotExist) || rt.ID() != desc.ID {
+			t.Fatalf("cleanup failure: %v %v", rt, err)
+		}
+		if active, err := Open(ctx, filepath.Join(root, "current")); err != nil || active.ID() != desc.ID {
+			t.Fatalf("current after cleanup: %v %v", active, err)
+		}
+	})
+	t.Run("physical current", func(t *testing.T) {
+		root := t.TempDir()
+		old := writeFakeRuntime(t, root, "finewine-26.3-1.2.5-r3", false)
+		if err := os.Rename(old, filepath.Join(root, "current")); err != nil {
+			t.Fatal(err)
+		}
+		opts := ProvisionOptions{InstallRoot: root, ResourcesDir: resources}
+		if _, err := Provision(ctx, opts, nil); err != ErrProvisionBusy {
+			t.Fatal(err)
+		}
+		opts.LockIdleGames = func(context.Context) (func() error, error) { return func() error { return nil }, nil }
+		if err := os.Mkdir(old, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Provision(ctx, opts, nil); !errors.Is(err, os.ErrExist) {
+			t.Fatal(err)
+		}
+		if err := os.Remove(old); err != nil {
+			t.Fatal(err)
+		}
+		rt, err := Provision(ctx, opts, nil)
+		if err != nil || rt.ID() != desc.ID {
+			t.Fatalf("upgrade: %v %v", rt, err)
+		}
+		if _, err := Open(ctx, old); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("interrupted move", func(t *testing.T) {
+		root := t.TempDir()
+		old := writeFakeRuntime(t, root, "r1", false)
+		if err := os.Symlink(filepath.Base(old), filepath.Join(root, ".migrate-current")); err != nil {
+			t.Fatal(err)
+		}
+		rt, err := Provision(ctx, ProvisionOptions{InstallRoot: root, ResourcesDir: t.TempDir(), LockIdleGames: func(context.Context) (func() error, error) { return func() error { return nil }, nil }}, nil)
+		if err != nil || rt.ID() != "r1" {
+			t.Fatalf("recovery: %v %v", rt, err)
+		}
+	})
 	// Provision never downgrades if a strictly newer runtime is active.
 	writeFakeRuntime(t, installRoot, "finewine-26.3-3.2.0-r2", true)
-	if err := activatePackage(installRoot, "finewine-26.3-3.2.0-r2"); err != nil {
+	if _, err := activatePackage(installRoot, "finewine-26.3-3.2.0-r2"); err != nil {
 		t.Fatal(err)
 	}
 	newer, err := Provision(ctx, ProvisionOptions{

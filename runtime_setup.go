@@ -88,12 +88,12 @@ func (r *runtimeSetup) start() {
 		if err == nil {
 			var lastStage string
 			var lastUpdate time.Time
-			installed, err = wine.Provision(ctx, wine.ProvisionOptions{ResourcesDir: filepath.Join(r.resources, "runtime")}, func(progress wine.ProvisionProgress) {
+			installed, err = wine.Provision(ctx, wine.ProvisionOptions{LockIdleGames: lockIdleGames, ResourcesDir: filepath.Join(r.resources, "runtime")}, func(progress wine.ProvisionProgress) {
 				if progress.Stage == "ready" {
 					return
 				}
 				now := time.Now()
-				if progress.Stage == lastStage && now.Sub(lastUpdate) < 500*time.Millisecond {
+				if progress.Stage == lastStage && progress.Completed != progress.Total && now.Sub(lastUpdate) < 500*time.Millisecond {
 					return
 				}
 				lastStage, lastUpdate = progress.Stage, now
@@ -111,17 +111,17 @@ func (r *runtimeSetup) start() {
 		r.update(func() {
 			r.cancel = nil
 			switch {
-			case errors.Is(err, context.Canceled):
-				r.publish(app.RuntimeState{Stage: "paused"})
-			case errors.Is(err, errRosettaUnavailable):
-				r.publish(app.RuntimeState{Stage: "rosetta", Error: "点击“安装 Rosetta”，在终端中按 Apple 提示完成安装，再返回 Pinion。"})
-			case err != nil:
-				r.publish(app.RuntimeState{Stage: "failed", Error: err.Error()})
-			default:
+			case installed.ID() != "":
 				r.publish(app.RuntimeState{Stage: "ready", ID: installed.ID()})
 				if r.onReady != nil {
 					r.onReady()
 				}
+			case errors.Is(err, context.Canceled):
+				r.publish(app.RuntimeState{Stage: "paused"})
+			case errors.Is(err, errRosettaUnavailable):
+				r.publish(app.RuntimeState{Stage: "rosetta", Error: "点击“安装 Rosetta”，在终端中按 Apple 提示完成安装，再返回 Pinion。"})
+			default:
+				r.publish(app.RuntimeState{Stage: "failed", Error: err.Error()})
 			}
 		})
 	}()

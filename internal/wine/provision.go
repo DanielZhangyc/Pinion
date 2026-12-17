@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -46,7 +45,8 @@ type ProvisionOptions struct {
 	// InstallRoot defaults to the launcher's independent Runtime directory.
 	InstallRoot string
 	// ResourcesDir defaults to <app>/Contents/Resources/runtime.
-	ResourcesDir string
+	ResourcesDir  string
+	LockIdleGames func(context.Context) (func() error, error)
 }
 
 type ProvisionProgress struct {
@@ -127,10 +127,29 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Runtime{}, err
 	}
+	migrate, err := migrationNeeded(root)
+	if err != nil {
+		return Runtime{}, err
+	}
+	if migrate {
+		if options.LockIdleGames == nil {
+			return Runtime{}, ErrProvisionBusy
+		}
+		release, err := options.LockIdleGames(ctx)
+		if err != nil {
+			return Runtime{}, err
+		}
+		defer func() { resultErr = errors.Join(resultErr, release()) }()
+	}
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return Runtime{}, err
 	}
-	root, err := filepath.EvalSymlinks(root)
+	if info, err := os.Lstat(root); err != nil {
+		return Runtime{}, err
+	} else if !info.IsDir() {
+		return Runtime{}, os.ErrPermission
+	}
+	root, err = filepath.EvalSymlinks(root)
 	if err != nil {
 		return Runtime{}, err
 	}
@@ -145,6 +164,32 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 			return Runtime{}, ErrProvisionBusy
 		}
 		return Runtime{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Runtime{}, err
+	}
+	needed, err := migrationNeeded(root)
+	if err != nil {
+		return Runtime{}, err
+	}
+	if needed && !migrate {
+		return Runtime{}, ErrProvisionBusy
+	}
+	if needed {
+		if err := migrateCurrent(ctx, root); err != nil {
+			return Runtime{}, err
+		}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return Runtime{}, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && (strings.HasPrefix(entry.Name(), ".install-") || strings.HasPrefix(entry.Name(), ".activate-")) {
+			if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+				return Runtime{}, err
+			}
+		}
 	}
 	resources, descriptor, descErr := resolveDescriptor()
 	// Another process can finish between the initial read and acquiring the lock.
@@ -175,11 +220,12 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if err := ctx.Err(); err != nil {
 			return Runtime{}, err
 		}
-		if err := activatePackage(root, descriptor.ID); err != nil {
+		activated, err := activatePackage(root, descriptor.ID)
+		if !activated {
 			return Runtime{}, err
 		}
 		report("ready", 1, 1)
-		return runtime, nil
+		return runtime, err
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Runtime{}, err
 	}
@@ -189,27 +235,50 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	}
 	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(stage)) }()
 	archive := filepath.Join(resources, descriptor.Archive)
+	var file *os.File
+	var downloads *os.Root
 	if info, err := os.Lstat(archive); errors.Is(err, os.ErrNotExist) {
 		if descriptor.URL == "" {
 			return Runtime{}, errors.New("应用未包含 FineWine 安装包，且未配置固定版本下载地址")
 		}
-		archive = filepath.Join(stage, descriptor.Archive)
-		if err := downloadPackage(ctx, descriptor, archive, report); err != nil {
+		downloads, file, err = openPart(root, descriptor)
+		if err != nil {
 			return Runtime{}, err
 		}
+		defer func() { resultErr = errors.Join(resultErr, downloads.Close()) }()
 	} else if err != nil {
 		return Runtime{}, err
 	} else if !info.Mode().IsRegular() {
 		return Runtime{}, errors.New("FineWine 安装包必须是普通文件")
+	} else {
+		file, err = os.Open(archive)
+		if err != nil {
+			return Runtime{}, err
+		}
 	}
-	if err := verifyPackage(ctx, archive, descriptor, report); err != nil {
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	if downloads != nil {
+		if err := downloadPackage(ctx, descriptor, root, file, report); err != nil {
+			return Runtime{}, err
+		}
+	}
+	if err := verifyPackage(ctx, file, descriptor, report); err != nil {
+		if downloads != nil && errors.Is(err, errPackageMismatch) {
+			if removeErr := downloads.Remove(filepath.Base(file.Name())); removeErr != nil {
+				return Runtime{}, errors.Join(err, removeErr)
+			}
+			return Runtime{}, errors.New("FineWine 安装包校验失败，已清理损坏的下载缓存，请点击“重新准备”重新下载。")
+		}
+		return Runtime{}, err
+	}
+	if err := checkSpace(root, 0, descriptor.UnpackedSize); err != nil {
 		return Runtime{}, err
 	}
 	payload := filepath.Join(stage, "payload")
 	if err := os.Mkdir(payload, 0700); err != nil {
 		return Runtime{}, err
 	}
-	if err := extractPackage(ctx, archive, payload, descriptor.UnpackedSize, report); err != nil {
+	if err := extractPackage(ctx, file, payload, descriptor.UnpackedSize, report); err != nil {
 		return Runtime{}, err
 	}
 	runtime, err := validateInstalledPackage(ctx, payload, descriptor)
@@ -222,32 +291,30 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if err := os.Rename(payload, version); err != nil {
 		return Runtime{}, err
 	}
-	published := false
-	defer func() {
-		if !published {
-			resultErr = errors.Join(resultErr, os.RemoveAll(version))
-		}
-	}()
-	if err := activatePackage(root, descriptor.ID); err != nil {
-		return Runtime{}, err
+	activated, err := activatePackage(root, descriptor.ID)
+	if !activated {
+		return Runtime{}, errors.Join(err, os.RemoveAll(version))
 	}
-	published = true
 	runtime.Root = version
 	report("ready", 1, 1)
-	return runtime, nil
+	if downloads != nil {
+		err = errors.Join(err, downloads.Remove(filepath.Base(file.Name())))
+	}
+	return runtime, err
 }
 
-func activatePackage(root, id string) (resultErr error) {
+func activatePackage(root, id string) (activated bool, resultErr error) {
 	stage, err := os.MkdirTemp(root, ".activate-*")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(stage)) }()
 	link := filepath.Join(stage, "current")
 	if err := os.Symlink(id, link); err != nil {
-		return err
+		return false, err
 	}
-	return os.Rename(link, filepath.Join(root, "current"))
+	err = os.Rename(link, filepath.Join(root, "current"))
+	return err == nil, err
 }
 
 func readPackageDescriptor(filename string) (PackageDescriptor, error) {
@@ -300,51 +367,21 @@ func validPackageURL(raw string) error {
 	return nil
 }
 
-func downloadPackage(ctx context.Context, d PackageDescriptor, destination string, report func(string, int64, int64)) error {
-	report("downloading", 0, d.Size)
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, d.URL, nil)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Accept-Encoding", "identity")
-	client := &http.Client{Timeout: 2 * time.Hour, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return errors.New("FineWine 下载重定向过多")
-		}
-		return validPackageURL(req.URL.String())
-	}}
-	response, err := client.Do(request)
-	if err != nil {
-		return fmt.Errorf("下载 FineWine：%w", err)
-	}
-	if response.StatusCode != http.StatusOK || response.ContentLength >= 0 && response.ContentLength != d.Size {
-		return errors.Join(fmt.Errorf("FineWine 下载响应无效：HTTP %d，长度 %d，需要 %d", response.StatusCode, response.ContentLength, d.Size), response.Body.Close())
-	}
-	file, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return errors.Join(err, response.Body.Close())
-	}
-	reader := &packageReader{ctx: ctx, reader: io.LimitReader(response.Body, d.Size+1), total: d.Size, report: func(done, total int64) { report("downloading", done, total) }}
-	n, copyErr := io.Copy(file, reader)
-	if copyErr == nil && n != d.Size {
-		copyErr = errors.New("FineWine 下载文件大小与发行描述符不一致")
-	}
-	return errors.Join(copyErr, file.Close(), response.Body.Close())
-}
-
-func verifyPackage(ctx context.Context, filename string, d PackageDescriptor, report func(string, int64, int64)) error {
+func verifyPackage(ctx context.Context, file *os.File, d PackageDescriptor, report func(string, int64, int64)) error {
 	report("verifying", 0, d.Size)
-	file, err := os.Open(filename)
+	hash := sha256.New()
+	reader := &packageReader{ctx: ctx, reader: io.NewSectionReader(file, 0, 1<<63-1), total: d.Size, report: func(done, total int64) { report("verifying", done, total) }}
+	n, err := io.Copy(hash, reader)
 	if err != nil {
 		return err
 	}
-	hash := sha256.New()
-	reader := &packageReader{ctx: ctx, reader: io.LimitReader(file, d.Size+1), total: d.Size, report: func(done, total int64) { report("verifying", done, total) }}
-	n, copyErr := io.Copy(hash, reader)
-	if copyErr == nil && (n != d.Size || !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), d.SHA256)) {
-		copyErr = errors.New("FineWine 安装包大小或 SHA-256 与发行描述符不一致")
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return errors.Join(copyErr, file.Close())
+	if n != d.Size || !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), d.SHA256) {
+		return errPackageMismatch
+	}
+	return nil
 }
 
 // packageReader applies cancellation within large file copies and bounds UI
@@ -379,13 +416,11 @@ func safePackageLink(name, target string) bool {
 	return target != "" && !path.IsAbs(target) && !strings.Contains(target, "\\") && filepath.IsLocal(path.Join(path.Dir(name), target))
 }
 
-func extractPackage(ctx context.Context, filename, destination string, size int64, report func(string, int64, int64)) (resultErr error) {
+func extractPackage(ctx context.Context, file *os.File, destination string, size int64, report func(string, int64, int64)) (resultErr error) {
 	report("extracting", 0, size)
-	file, err := os.Open(filename)
-	if err != nil {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	compressed, err := gzip.NewReader(file)
 	if err != nil {
 		return err

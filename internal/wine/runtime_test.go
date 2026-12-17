@@ -1,6 +1,7 @@
 package wine
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -246,7 +247,85 @@ func TestInterruptedRuntimeUpgradeWithRetina(t *testing.T) {
 	}
 }
 
+func TestResumeThroughPendingRuntime(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PINION_DATA_ROOT", root)
+	_, prefix := readyPrefix(t, "dxmt", "y")
+	marker := filepath.Join(prefix, "gryph-prefix.json")
+	if err := writeProfile(marker, prefixProfile{Schema: 2, RuntimeID: "r1", PendingRuntimeID: "r2", Backend: "dxmt"}); err != nil {
+		t.Fatal(err)
+	}
+	before := prefixFile(t, prefix, "gryph-prefix.json")
+	managed := filepath.Join(root, "Runtime")
+	next := Runtime{Root: filepath.Join(managed, "r3"), id: "r3"}
+	opts := LaunchOptions{Backend: "dxmt"}
+	refused := func() {
+		err := next.Prepare(t.Context(), prefix, opts, nil)
+		if err == nil || !strings.Contains(err.Error(), "请先恢复 r2") || prefixFile(t, prefix, "gryph-prefix.json") != before {
+			t.Fatalf("pending marker: %v", err)
+		}
+	}
+	refused()
+	outside := writeFakeRuntime(t, t.TempDir(), "r2", false)
+	if err := os.Mkdir(managed, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(managed, "r2")
+	if err := os.Symlink(outside, dir); err != nil {
+		t.Fatal(err)
+	}
+	refused()
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"r2", "r3"} {
+		dir := writeFakeRuntime(t, managed, id, false)
+		var m manifest
+		if err := json.Unmarshal([]byte(prefixFile(t, dir, "runtime.json")), &m); err != nil {
+			t.Fatal(err)
+		}
+		for rel, script := range map[string]string{
+			"bin/wineserver": "#!/bin/sh\nexit 0\n",
+			"bin/wine": `#!/bin/sh
+if [ "$1" = wineboot.exe ]; then echo ` + id + ` >> "$WINEPREFIX/order"; fi
+if [ "$2" = query ]; then
+case "$5" in Version) value=win11;; RetinaMode) value=y;; *) value=builtin;; esac
+echo "$5 REG_SZ $value"
+fi
+`,
+		} {
+			if err := os.WriteFile(filepath.Join(dir, rel), []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			m.Files[rel] = fmt.Sprintf("%x", sha256.Sum256([]byte(script)))
+		}
+		data, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "runtime.json"), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := next.Prepare(t.Context(), prefix, opts, nil); err != nil {
+		t.Fatal(err)
+	}
+	var final prefixProfile
+	if err := json.Unmarshal([]byte(prefixFile(t, prefix, "gryph-prefix.json")), &final); err != nil {
+		t.Fatal(err)
+	}
+	if !final.Ready || final.RuntimeID != "r3" || final.PendingRuntimeID != "" || prefixFile(t, prefix, "order") != "r2\nr3\n" || prefixFile(t, prefix, "drive_c/user.txt") != "drive_c/user.txt" {
+		t.Fatal(final)
+	}
+}
+
 func TestLaunchEnvironment(t *testing.T) {
+	for _, key := range []string{"AWS_TEST_VAR", "R2_TEST_VAR"} {
+		t.Setenv(key, "external")
+		if slices.Contains((Runtime{}).baseEnvironment(t.TempDir(), ""), key+"=external") {
+			t.Errorf("%s leaked", key)
+		}
+	}
 	for _, key := range []string{"DXMT_CONFIG", "DXMT_ENABLE_NVEXT", "DXMT_EXTERNAL", "MTL_HUD_ENABLED", "MTL_EXTERNAL", "MVK_EXTERNAL", "WINEDEBUG"} {
 		t.Setenv(key, "external")
 	}
