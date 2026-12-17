@@ -17,7 +17,15 @@ func main() {
 	source := flag.String("source", "", "absolute path to a complete FineWine runtime")
 	output := flag.String("output", "resources/runtime", "package output directory")
 	url := flag.String("url", "", "optional pinned HTTPS archive URL for online distribution")
+	verify := flag.String("verify-descriptor", "", "validate a lightweight descriptor offline")
 	flag.Parse()
+	if *verify != "" {
+		if _, err := wine.VerifyRuntimeDescriptor(*verify); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *source == "" {
 		fmt.Fprintln(os.Stderr, "-source is required; no existing runtime is selected implicitly")
 		os.Exit(2)
