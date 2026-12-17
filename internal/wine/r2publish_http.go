@@ -290,6 +290,13 @@ func (c *r2Client) upload(ctx context.Context, a r2Archive) (resultErr error) {
 	return err
 }
 
+func r2ErrorResponse(data []byte) bool {
+	var failure struct {
+		XMLName xml.Name `xml:"Error"`
+	}
+	return xml.Unmarshal(data, &failure) == nil
+}
+
 // A reconciled object may belong to a competing writer. Only a confirmed
 // completion releases our own upload ID without an abort.
 func (c *r2Client) finish(ctx context.Context, a r2Archive, method string, q url.Values, h http.Header, body []byte) (bool, error) {
@@ -307,9 +314,11 @@ func (c *r2Client) finish(ctx context.Context, a r2Archive, method string, q url
 			if method == "POST" && xml.Unmarshal(data, &result) == nil && result.ETag != "" {
 				return true, nil
 			}
-			return false, errors.New("R2 write rejected in HTTP 200 response")
+			if r2ErrorResponse(data) {
+				return false, errors.New("R2 write rejected in HTTP 200 response")
+			}
 		}
-		if resp.StatusCode < 500 && resp.StatusCode != 412 && resp.StatusCode != 409 && resp.StatusCode != 408 && readErr == nil {
+		if resp.StatusCode != 200 && resp.StatusCode < 500 && resp.StatusCode != 412 && resp.StatusCode != 409 && resp.StatusCode != 408 && readErr == nil {
 			return false, fmt.Errorf("R2 write HTTP %d", resp.StatusCode)
 		}
 	}

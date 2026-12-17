@@ -15,6 +15,38 @@ import (
 	"time"
 )
 
+func TestR2DeltaRepeat(t *testing.T) {
+	testChannel(t)
+	from, _, d, full, first, delta := deltaFixture(t)
+	source := filepath.Join(t.TempDir(), "source")
+	old, err := ReadPackageDescriptor(filepath.Join(from, PackageDescriptorName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := expandArchive(t.Context(), filepath.Join(from, old.Archive), source, old, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"runtime.json", "added", "media"} {
+		stamp := time.Unix(1234567890, 0)
+		if err := os.Chtimes(filepath.Join(full, name), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := filepath.Join(t.TempDir(), "second")
+	again, err := BuildDelta(t.Context(), source, full, d, next)
+	if err != nil || again == nil || *again != *delta {
+		t.Fatal("delta identity changed", delta, again, err)
+	}
+	one, err := os.ReadFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := os.ReadFile(next)
+	if err != nil || !bytes.Equal(one, two) {
+		t.Fatal("delta bytes changed", err)
+	}
+}
+
 func TestR2Publish(t *testing.T) {
 	key := testChannel(t)
 	from, to, d, _, _, _ := deltaFixture(t)
@@ -86,6 +118,10 @@ func TestR2Publish(t *testing.T) {
 				return
 			}
 			if path == channel {
+				if mode == "error" {
+					fmt.Fprint(w, "<Error><Message>secretCanary</Message></Error>")
+					return
+				}
 				if len(ranges) != 3 || r.Header.Get("Cache-Control") != stableCache || r.Header.Get("Content-Type") != "application/json" {
 					t.Error("premature or invalid channel PUT")
 				}
@@ -117,6 +153,9 @@ func TestR2Publish(t *testing.T) {
 			metadata[path] = r.Header.Clone()
 			if mode == "unknown" && path == channel {
 				w.WriteHeader(503)
+			}
+			if mode == "ambiguous" && path == channel {
+				fmt.Fprint(w, "<Result")
 			}
 			return
 		}
@@ -183,11 +222,24 @@ func TestR2Publish(t *testing.T) {
 	o.Initialize = false
 	o.PublishChannel = false
 	o.VerifyOnly = true
+	o.MinVersion = "v0.4.0"
 	setMode("")
 	if err := c.publish(t.Context(), o); err != nil {
 		t.Fatal(err)
 	}
 	check(1, 1, 2)
+	for _, bounds := range [][2]string{{"0.3.0", ""}, {"0.4.0", "0.6.0"}} {
+		verify := o
+		verify.DeltaFrom = nil
+		verify.MinVersion, verify.MaxVersion = bounds[0], bounds[1]
+		verify.Descriptor = filepath.Join(dir, "incompatible")
+		if c.publish(t.Context(), verify) == nil {
+			t.Error("accepted different signed bounds", bounds)
+		}
+		if _, err := os.Stat(verify.Descriptor); !os.IsNotExist(err) {
+			t.Error("wrote incompatible descriptor")
+		}
+	}
 	setMode("stale")
 	o.Descriptor = filepath.Join(dir, "must-not-write")
 	if c.publish(t.Context(), o) == nil {
@@ -197,14 +249,15 @@ func TestR2Publish(t *testing.T) {
 		t.Fatal("stale descriptor")
 	}
 	remove := PublishOptions{PublishChannel: true, KeyPath: o.KeyPath, KeyID: o.KeyID, RemoveDelta: "r2:r1"}
-	for _, failure := range []string{"weak", "conflict"} {
+	for _, failure := range []string{"weak", "conflict", "error"} {
 		setMode(failure)
-		if c.publish(t.Context(), remove) == nil {
+		err := c.publish(t.Context(), remove)
+		if err == nil || failure == "error" && err.Error() != "stable PUT rejected in HTTP 200 response" {
 			t.Fatal(failure)
 		}
 		check(1, 1, 2)
 	}
-	setMode("")
+	setMode("ambiguous")
 	if err := c.publish(t.Context(), remove); err != nil {
 		t.Fatal(err)
 	}

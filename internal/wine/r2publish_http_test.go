@@ -68,7 +68,7 @@ func TestR2Multipart(t *testing.T) {
 	if err := os.WriteFile(file, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"direct", "complete", "error", "cancel", "partFail", "conflict", "exists"} {
+	for _, mode := range []string{"direct", "complete", "error", "cancel", "partFail", "conflict", "exists", "empty", "truncated"} {
 		t.Run(mode, func(t *testing.T) {
 			size := len(data)
 			if mode == "direct" {
@@ -78,6 +78,8 @@ func TestR2Multipart(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var abort, parts, complete atomic.Int32
+			var heads, gets atomic.Int32
+			reconcile := mode == "exists" || mode == "empty" || mode == "truncated"
 			c := testR2(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.EscapedPath() != "/bucket/pinion/a%20b" {
 					t.Error("wrong path")
@@ -94,12 +96,14 @@ func TestR2Multipart(t *testing.T) {
 					abort.Add(1)
 					w.WriteHeader(204)
 				case "HEAD":
-					if mode == "exists" {
+					heads.Add(1)
+					if reconcile {
 						w.Header().Set("Content-Length", fmt.Sprint(size))
 						return
 					}
 					w.WriteHeader(404)
 				case "GET":
+					gets.Add(1)
 					w.Write(data)
 				case "PUT":
 					n, err := io.Copy(io.Discard, r.Body)
@@ -137,6 +141,13 @@ func TestR2Multipart(t *testing.T) {
 						fmt.Fprint(w, "<Error><Message>secretCanary</Message></Error>")
 						return
 					}
+					if mode == "empty" {
+						return
+					}
+					if mode == "truncated" {
+						fmt.Fprint(w, "<CompleteMultipartUploadResult><ETag>done</ETag>")
+						return
+					}
 					if mode == "conflict" || mode == "exists" {
 						w.WriteHeader(412)
 						return
@@ -151,12 +162,15 @@ func TestR2Multipart(t *testing.T) {
 				if err != nil || abort.Load() != 0 || complete.Load() != 1 {
 					t.Fatal(err, abort.Load(), complete.Load())
 				}
-			} else if mode == "exists" {
-				if err != nil || abort.Load() != 1 {
-					t.Fatal("reconciled but left orphan upload", err, abort.Load())
+			} else if reconcile {
+				if err != nil || abort.Load() != 1 || heads.Load() != 1 || gets.Load() != 1 || complete.Load() != 1 {
+					t.Fatal("expected private reconciliation and abort", err, heads.Load(), gets.Load(), abort.Load())
 				}
 			} else if err == nil || abort.Load() != 1 || strings.Contains(err.Error(), "Canary") {
 				t.Fatal("missing abort or credential leak", abort.Load())
+			}
+			if mode == "error" && heads.Load() != 0 {
+				t.Fatal("explicit error treated as unknown")
 			}
 			a.size = int64(partSize)*10000 + 1
 			if c.upload(ctx, a) == nil {

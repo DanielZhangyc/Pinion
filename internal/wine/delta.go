@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const deltaName = ".delta.json"
@@ -248,6 +249,8 @@ func BuildDelta(ctx context.Context, from, to string, d PackageDescriptor, outpu
 					return err
 				}
 				h.Name, h.Mode, h.Uid, h.Gid, h.Uname, h.Gname = name, int64(info.Mode().Perm()), 0, 0, "", ""
+				// Local extraction times must not change the immutable object key.
+				h.ModTime, h.AccessTime, h.ChangeTime = time.Time{}, time.Time{}, time.Time{}
 				if err := tw.WriteHeader(h); err != nil {
 					return err
 				}

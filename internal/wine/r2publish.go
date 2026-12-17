@@ -99,8 +99,8 @@ func (c *r2Client) commit(ctx context.Context, raw []byte, tag string) error {
 	resp, err := c.request(ctx, "PUT", stableKey, nil, h, raw, false)
 	if err == nil {
 		body, readErr := readR2(resp, 1<<20)
-		if resp.StatusCode == 200 && readErr == nil && len(body) > 0 {
-			return errors.New("unexpected stable PUT response")
+		if resp.StatusCode == 200 && readErr == nil && r2ErrorResponse(body) {
+			return errors.New("stable PUT rejected in HTTP 200 response")
 		}
 		if resp.StatusCode != 200 && resp.StatusCode != 412 && resp.StatusCode != 409 && resp.StatusCode != 408 && resp.StatusCode < 500 {
 			return fmt.Errorf("stable PUT HTTP %d", resp.StatusCode)
@@ -145,6 +145,13 @@ func (o PublishOptions) update(p *ChannelPayload, r ChannelRelease) error {
 	if old.Descriptor() != r.Descriptor() {
 		return errors.New("immutable release conflict")
 	}
+	if o.VerifyOnly {
+		// An explicit minimum with no maximum requests an unbounded release.
+		if o.MinVersion != "" && !sameBound(o.MinVersion, old.MinAppVersion) ||
+			(o.MinVersion != "" || o.MaxVersion != "") && !sameBound(o.MaxVersion, *old.MaxAppVersion) {
+			return ErrRuntimeIncompatible
+		}
+	}
 	for _, delta := range r.Deltas {
 		i := slices.IndexFunc(old.Deltas, func(d ChannelDelta) bool { return d.FromID == delta.FromID })
 		if i < 0 {
@@ -160,6 +167,15 @@ func (o PublishOptions) update(p *ChannelPayload, r ChannelRelease) error {
 		old.MinAppVersion, old.MaxAppVersion = r.MinAppVersion, r.MaxAppVersion
 	}
 	return nil
+}
+
+func sameBound(requested, signed string) bool {
+	if requested == "" || signed == "" {
+		return requested == signed
+	}
+	want, err := stableVersion(requested)
+	got, signedErr := stableVersion(signed)
+	return err == nil && signedErr == nil && want == got
 }
 
 func (o PublishOptions) sign(p ChannelPayload) ([]byte, error) {
