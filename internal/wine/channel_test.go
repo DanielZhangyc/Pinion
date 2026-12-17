@@ -353,9 +353,26 @@ func TestChannelHTTP(t *testing.T) {
 	}
 }
 
+func TestChannelProductionTrust(t *testing.T) {
+	if TrustedRuntimeHost != "dl.xy0v0.top" || TrustedChannelURL != "https://dl.xy0v0.top/pinion/channel/stable.json" {
+		t.Fatal("unexpected production channel endpoint")
+	}
+	if len(TrustedChannelPublicKeys["k1"]) != ed25519.PublicKeySize {
+		t.Fatal("missing production trust root")
+	}
+}
+
 func TestChannelDisabledAndStateIntegrity(t *testing.T) {
 	key := testChannel(t)
 	root := filepath.Join(t.TempDir(), "Runtime")
+	keys := TrustedChannelPublicKeys
+	TrustedChannelPublicKeys = nil
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := CheckChannel(ctx, root, false, "0.4.0", PackageDescriptor{}); !errors.Is(err, ErrChannelDisabled) {
+		t.Fatal(err)
+	}
+	TrustedChannelPublicKeys = keys
 	TrustedChannelURL = ""
 	if _, err := CheckChannel(t.Context(), root, false, "0.4.0", PackageDescriptor{}); !errors.Is(err, ErrChannelDisabled) {
 		t.Fatal(err)

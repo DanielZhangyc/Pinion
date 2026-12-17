@@ -19,14 +19,21 @@ const channelLimit = 256 << 10
 const channelDomain = "pinion-runtime-channel-v1\n"
 
 var (
-	TrustedRuntimeHost       string
-	TrustedChannelURL        string
-	TrustedChannelPublicKeys = map[string]ed25519.PublicKey{}
-	ErrChannelDisabled       = errors.New("runtime channel disabled")
-	ErrChannelRollback       = errors.New("runtime channel rollback or sequence conflict")
-	ErrReleaseWithdrawn      = errors.New("runtime release no longer authorized")
-	ErrDeltaWithdrawn        = errors.New("runtime delta no longer authorized")
-	errInvalidChannel        = errors.New("invalid runtime channel")
+	TrustedRuntimeHost       = "dl.xy0v0.top"
+	TrustedChannelURL        = "https://" + TrustedRuntimeHost + "/pinion/channel/stable.json"
+	TrustedChannelPublicKeys = map[string]ed25519.PublicKey{
+		"k1": {
+			0x65, 0x0f, 0xe1, 0x71, 0xaa, 0xe7, 0x13, 0x16,
+			0x7c, 0x87, 0x4d, 0xa2, 0xde, 0x18, 0xc3, 0x31,
+			0x14, 0xa6, 0xa4, 0x3d, 0x22, 0xab, 0x8e, 0x7d,
+			0x81, 0x18, 0xf5, 0xa3, 0x73, 0xf7, 0xc7, 0x05,
+		},
+	}
+	ErrChannelDisabled  = errors.New("runtime channel disabled")
+	ErrChannelRollback  = errors.New("runtime channel rollback or sequence conflict")
+	ErrReleaseWithdrawn = errors.New("runtime release no longer authorized")
+	ErrDeltaWithdrawn   = errors.New("runtime delta no longer authorized")
+	errInvalidChannel   = errors.New("invalid runtime channel")
 )
 
 type channelEnvelope struct {
