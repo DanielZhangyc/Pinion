@@ -30,7 +30,7 @@ func migrateCurrent(ctx context.Context, root string) error {
 		return err
 	}
 	if _, err := os.Lstat(current); err == nil {
-		rt, err := Open(ctx, current)
+		rt, err := openManaged(ctx, root, "current")
 		if err != nil {
 			return err
 		}
@@ -63,7 +63,7 @@ func migrateCurrent(ctx context.Context, root string) error {
 		if !info.IsDir() {
 			return os.ErrInvalid
 		}
-		rt, err := Open(ctx, target)
+		rt, err := openManaged(ctx, root, id)
 		if err != nil {
 			return err
 		}

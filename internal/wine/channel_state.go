@@ -2,8 +2,10 @@ package wine
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -16,9 +18,10 @@ import (
 const channelStateName = ".channel-state.json"
 
 type channelState struct {
-	Sequence      uint64 `json:"sequence"`
-	PayloadSHA256 string `json:"payloadSha256"`
-	Envelope      []byte `json:"envelope"`
+	Sequence       uint64 `json:"sequence"`
+	PayloadSHA256  string `json:"payloadSha256"`
+	Envelope       []byte `json:"envelope"`
+	EnvelopeSHA256 string `json:"envelopeSha256"`
 }
 
 func lockChannel(root string) (*os.File, error) {
@@ -37,8 +40,11 @@ func lockChannel(root string) (*os.File, error) {
 
 // A fresh installation without a saved sequence cannot detect replay of a valid signed channel.
 func readChannelState(root string) (channelState, ChannelPayload, error) {
+	return readSignedFile(filepath.Join(root, channelStateName))
+}
+
+func readSignedFile(path string) (channelState, ChannelPayload, error) {
 	var state channelState
-	path := filepath.Join(root, channelStateName)
 	before, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return state, ChannelPayload{}, nil
@@ -70,18 +76,22 @@ func readChannelState(root string) (channelState, ChannelPayload, error) {
 		return state, ChannelPayload{}, errInvalidChannel
 	}
 	p, digest, err := verifyChannel(state.Envelope)
-	if err != nil || p.Sequence != state.Sequence || digest != state.PayloadSHA256 {
+	if err != nil || p.Sequence != state.Sequence || digest != state.PayloadSHA256 || state.EnvelopeSHA256 != fmt.Sprintf("%x", sha256.Sum256(state.Envelope)) {
 		return state, ChannelPayload{}, errInvalidChannel
 	}
 	return state, p, nil
 }
 
-func saveChannel(root string, state channelState) (resultErr error) {
+func saveChannel(root string, state channelState) error {
+	return saveSignedFile(filepath.Join(root, channelStateName), state)
+}
+
+func saveSignedFile(path string, state channelState) (resultErr error) {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(root, ".channel-state-*")
+	f, err := os.CreateTemp(filepath.Dir(path), ".channel-state-*")
 	if err != nil {
 		return err
 	}
@@ -97,7 +107,7 @@ func saveChannel(root string, state channelState) (resultErr error) {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(root, channelStateName))
+	return os.Rename(f.Name(), path)
 }
 
 func acceptChannel(ctx context.Context, root string, raw []byte) (payload ChannelPayload, resultErr error) {
@@ -124,7 +134,7 @@ func acceptChannel(ctx context.Context, root string, raw []byte) (payload Channe
 		return ChannelPayload{}, ErrChannelRollback
 	}
 	if p.Sequence > old.Sequence {
-		if err := saveChannel(root, channelState{Sequence: p.Sequence, PayloadSHA256: digest, Envelope: raw}); err != nil {
+		if err := saveChannel(root, channelState{Sequence: p.Sequence, PayloadSHA256: digest, Envelope: raw, EnvelopeSHA256: fmt.Sprintf("%x", sha256.Sum256(raw))}); err != nil {
 			return ChannelPayload{}, err
 		}
 	}
@@ -174,23 +184,23 @@ func CheckChannel(ctx context.Context, root string, dev bool, appVersion string,
 }
 
 // Caller holds the install lock and retains the returned lock through the commit.
-func (t *ChannelTarget) lockAuthorized(root string, d PackageDescriptor, delta *ChannelDelta) (*os.File, error) {
+func (t *ChannelTarget) lockAuthorized(ctx context.Context, root string, d PackageDescriptor, delta *ChannelDelta) (*os.File, channelState, error) {
 	lock, err := lockChannel(root)
 	if err != nil {
-		return nil, err
+		return nil, channelState{}, err
 	}
-	_, p, err := readChannelState(root)
+	state, p, err := readChannelState(root)
 	if err == nil {
-		err = t.authorize(p, d, delta)
+		err = t.authorize(p, d, delta, appVersion(ctx))
 	}
 	if err != nil {
-		return nil, errors.Join(err, lock.Close())
+		return nil, channelState{}, errors.Join(err, lock.Close())
 	}
-	return lock, nil
+	return lock, state, nil
 }
 
-func (t *ChannelTarget) checkAuthorized(root string, d PackageDescriptor) error {
-	lock, err := t.lockAuthorized(root, d, nil)
+func (t *ChannelTarget) checkAuthorized(ctx context.Context, root string, d PackageDescriptor) error {
+	lock, _, err := t.lockAuthorized(ctx, root, d, nil)
 	if err != nil {
 		return err
 	}

@@ -139,7 +139,7 @@ func downloadPackage(ctx context.Context, d PackageDescriptor, root string, file
 			return err
 		}
 		report("downloading", offset, d.Size)
-		if err := target.checkAuthorized(root, d); err != nil {
+		if err := target.checkAuthorized(ctx, root, d); err != nil {
 			return err
 		}
 		retry, err := downloadAttempt(ctx, d, root, file, offset, report, time.Minute)

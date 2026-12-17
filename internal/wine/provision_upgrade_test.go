@@ -11,7 +11,7 @@ import (
 )
 
 func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
-	ctx := context.Background()
+	ctx := WithAppVersion(context.Background(), "0.4.0")
 
 	// Build a bundled package for finewine-26.3-3.2.0-r1 with 0013 IPC hooks.
 	sourceRoot := t.TempDir()
@@ -38,6 +38,7 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 	if desc.ID != "finewine-26.3-3.2.0-r1" {
 		t.Fatalf("packaged ID = %q, want finewine-26.3-3.2.0-r1", desc.ID)
 	}
+	t.Run("reset", func(t *testing.T) { testDamageReset(t, resources, desc) })
 
 	t.Run("withdraw before activation", func(t *testing.T) {
 		key := testChannel(t)
@@ -135,6 +136,39 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 		}
 		if rt, err := Provision(ctx, opts, nil); err != nil || rt.ID() != r.ID {
 			t.Fatal(rt, err)
+		}
+		t.Setenv("PINION_DATA_ROOT", filepath.Dir(root))
+		t.Setenv(AutomationRuntimeEnvironment, "")
+		old := WithAppVersion(ctx, "0.3.2")
+		if _, err := Discover(old); !errors.Is(err, ErrRuntimeIncompatible) {
+			t.Fatalf("launch: %v", err)
+		}
+		if _, err := Provision(old, opts, nil); !errors.Is(err, ErrRuntimeIncompatible) {
+			t.Fatalf("reuse: %v", err)
+		}
+		if _, err := DiscoverAutomation(old); !errors.Is(err, ErrAutomationRuntimeUnavailable) {
+			t.Fatalf("automation: %v", err)
+		}
+		if rt, err := DiscoverAutomation(ctx); err != nil || rt.ID() != r.ID {
+			t.Fatal(rt, err)
+		}
+		if err := os.Remove(filepath.Join(root, "current")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DiscoverAutomation(old); !errors.Is(err, ErrAutomationRuntimeUnavailable) {
+			t.Fatalf("sibling: %v", err)
+		}
+		if _, err := Provision(old, ProvisionOptions{InstallRoot: root, ResourcesDir: resources}, nil); !errors.Is(err, ErrRuntimeIncompatible) {
+			t.Fatalf("reactivation bypassed credential: %v", err)
+		}
+		if err := os.Symlink(r.ID, filepath.Join(root, "current")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := acceptChannel(ctx, root, testEnvelope(t, key, 4)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Discover(old); !errors.Is(err, ErrRuntimeIncompatible) {
+			t.Fatalf("receipt after withdrawal: %v", err)
 		}
 		if err := os.WriteFile(filepath.Join(root, channelStateName), []byte("broken"), 0600); err != nil {
 			t.Fatal(err)

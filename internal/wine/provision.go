@@ -68,6 +68,57 @@ func DefaultResourcesDir() (string, error) {
 	return filepath.Clean(filepath.Join(filepath.Dir(executable), "..", "Resources", "runtime")), nil
 }
 
+func (options ProvisionOptions) root() (string, error) {
+	root := options.InstallRoot
+	if root == "" {
+		layout, err := paths.Resolve()
+		if err != nil {
+			return "", err
+		}
+		root = filepath.Join(layout.Data, "Runtime")
+	}
+	if !filepath.IsAbs(root) {
+		return "", errors.New("FineWine 安装路径必须是绝对路径")
+	}
+	return root, nil
+}
+
+func (options ProvisionOptions) resolveDescriptor() (string, PackageDescriptor, error) {
+	if options.RemoteTarget != nil {
+		return "", options.RemoteTarget.release.Descriptor(), nil
+	}
+	resources := options.ResourcesDir
+	if resources == "" {
+		var err error
+		resources, err = DefaultResourcesDir()
+		if err != nil {
+			return "", PackageDescriptor{}, err
+		}
+	}
+	if !filepath.IsAbs(resources) {
+		return "", PackageDescriptor{}, errors.New("FineWine 资源路径必须是绝对路径")
+	}
+	descriptor, err := ReadPackageDescriptor(filepath.Join(resources, PackageDescriptorName))
+	if err != nil {
+		return resources, PackageDescriptor{}, err
+	}
+	return resources, descriptor, nil
+}
+
+func lockInstall(root string) (*os.File, error) {
+	lock, err := os.OpenFile(filepath.Join(root, ".install.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, errors.Join(ErrProvisionBusy, lock.Close())
+		}
+		return nil, errors.Join(err, lock.Close())
+	}
+	return lock, nil
+}
+
 // Provision reuses an up-to-date installed runtime, installs the pinned package,
 // or upgrades an older valid installation when the bundled package carries a
 // strictly newer runtime ID (keeping previous version directories intact).
@@ -79,51 +130,23 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if err := ctx.Err(); err != nil {
 		return Runtime{}, err
 	}
-	root := options.InstallRoot
-	if root == "" {
-		layout, err := paths.Resolve()
-		if err != nil {
-			return Runtime{}, err
-		}
-		root = filepath.Join(layout.Data, "Runtime")
-	}
-	if !filepath.IsAbs(root) {
-		return Runtime{}, errors.New("FineWine 安装路径必须是绝对路径")
+	root, err := options.root()
+	if err != nil {
+		return Runtime{}, err
 	}
 	report := func(stage string, done, total int64) {
 		if progress != nil {
 			progress(ProvisionProgress{Stage: stage, Completed: done, Total: total})
 		}
 	}
-	resolveDescriptor := func() (string, PackageDescriptor, error) {
-		if options.RemoteTarget != nil {
-			return "", options.RemoteTarget.release.Descriptor(), nil
-		}
-		resources := options.ResourcesDir
-		if resources == "" {
-			var err error
-			resources, err = DefaultResourcesDir()
-			if err != nil {
-				return "", PackageDescriptor{}, err
-			}
-		}
-		if !filepath.IsAbs(resources) {
-			return "", PackageDescriptor{}, errors.New("FineWine 资源路径必须是绝对路径")
-		}
-		descriptor, err := ReadPackageDescriptor(filepath.Join(resources, PackageDescriptorName))
-		if err != nil {
-			return resources, PackageDescriptor{}, err
-		}
-		return resources, descriptor, nil
-	}
 	report("checking", 0, 0)
 	current := filepath.Join(root, "current")
 	if _, err := os.Lstat(current); err == nil {
-		runtime, err := Open(ctx, current)
+		runtime, err := inspectCurrent(ctx, root)
 		if err != nil {
-			return Runtime{}, fmt.Errorf("现有 FineWine 损坏，保留原文件以便检查：%w", err)
+			return Runtime{}, err
 		}
-		_, descriptor, descErr := resolveDescriptor()
+		_, descriptor, descErr := options.resolveDescriptor()
 		if descErr != nil || compareNatural(descriptor.ID, runtime.ID()) <= 0 {
 			report("ready", 1, 1)
 			return runtime, cleanupReady(root, runtime, descriptor)
@@ -156,24 +179,18 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		return Runtime{}, err
 	}
 	current = filepath.Join(root, "current")
-	lock, err := os.OpenFile(filepath.Join(root, ".install.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	lock, err := lockInstall(root)
 	if err != nil {
 		return Runtime{}, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return Runtime{}, ErrProvisionBusy
-		}
-		return Runtime{}, err
-	}
 	if err := ctx.Err(); err != nil {
 		return Runtime{}, err
 	}
 	if _, err := privateDirectory(root); err != nil {
 		return Runtime{}, err
 	}
-	resources, descriptor, descErr := resolveDescriptor()
+	resources, descriptor, descErr := options.resolveDescriptor()
 	archive := filepath.Join(resources, descriptor.Archive)
 	var info os.FileInfo
 	if descErr == nil && options.RemoteTarget == nil {
@@ -184,7 +201,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	}
 	remote := info == nil && descriptor.URL != ""
 	if remote {
-		if err := options.RemoteTarget.checkAuthorized(root, descriptor); err != nil {
+		if err := options.RemoteTarget.checkAuthorized(ctx, root, descriptor); err != nil {
 			return Runtime{}, err
 		}
 	}
@@ -203,9 +220,9 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	// Another process can finish between the initial read and acquiring the lock.
 	var active Runtime
 	if _, statErr := os.Lstat(current); statErr == nil {
-		active, err = Open(ctx, current)
+		active, err = inspectCurrent(ctx, root)
 		if err != nil {
-			return Runtime{}, fmt.Errorf("现有 FineWine 损坏，保留原文件以便检查：%w", err)
+			return Runtime{}, err
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return Runtime{}, statErr
@@ -225,9 +242,9 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		// A crash may leave a fully validated version before current is published.
 		// Revalidate it against the descriptor's pinned manifest without replacing
 		// any existing file, then finish activation under the same install lock.
-		runtime, err := validateInstalledPackage(ctx, version, descriptor)
+		runtime, err := inspectVersion(ctx, root, descriptor)
 		if err != nil {
-			return Runtime{}, fmt.Errorf("FineWine 现有版本目录与安装包不符，保留原文件：%w", err)
+			return Runtime{}, err
 		}
 		if err := ctx.Err(); err != nil {
 			return Runtime{}, err
@@ -431,15 +448,30 @@ func cleanupReady(root string, rt Runtime, d PackageDescriptor) (resultErr error
 
 func (o ProvisionOptions) activate(ctx context.Context, root string, d PackageDescriptor, remote bool, payload string) (activated bool, resultErr error) {
 	id := d.ID
+	var receipt channelState
 	if remote {
-		lock, err := o.RemoteTarget.lockAuthorized(root, d, nil)
+		lock, state, err := o.RemoteTarget.lockAuthorized(ctx, root, d, nil)
 		if err != nil {
 			return false, err
 		}
 		defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
+		receipt = state
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if receipt.Sequence != 0 {
+		if err := saveCompatibility(root, id, receipt); err != nil {
+			return false, err
+		}
+	} else {
+		dir := payload
+		if dir == "" {
+			dir = filepath.Join(root, id)
+		}
+		if err := checkCompatibility(ctx, root, Runtime{Root: dir, id: id}); err != nil {
+			return false, err
+		}
 	}
 	if payload != "" {
 		version := filepath.Join(root, id)

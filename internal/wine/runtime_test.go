@@ -322,7 +322,23 @@ fi
 	if err := next.Prepare(t.Context(), prefix, LaunchOptions{Backend: "dxmt"}, nil); err == nil || prefixFile(t, prefix, "gryph-prefix.json") != before {
 		t.Fatal("probe resumed pending migration")
 	}
-	if err := next.Prepare(t.Context(), prefix, opts, nil); err != nil {
+	key := testChannel(t)
+	r := testRelease("r2")
+	r.ManifestSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(prefixFile(t, dir, "runtime.json"))))
+	if _, err := acceptChannel(t.Context(), managed, testEnvelope(t, key, 1, r)); err != nil {
+		t.Fatal(err)
+	}
+	state, _, err := readChannelState(managed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCompatibility(managed, "r2", state); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Prepare(WithAppVersion(t.Context(), "0.3.2"), prefix, opts, nil); err == nil || prefixFile(t, prefix, "gryph-prefix.json") != before {
+		t.Fatal("incompatible pending upgraded")
+	}
+	if err := next.Prepare(WithAppVersion(t.Context(), "0.4.0"), prefix, opts, nil); err != nil {
 		t.Fatal(err)
 	}
 	var final prefixProfile

@@ -178,10 +178,10 @@ func TestChannelStateAndWithdrawal(t *testing.T) {
 	if _, err := accept(testEnvelope(t, key, 3, r)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := target.lockAuthorized(root, r.Descriptor(), &delta); !errors.Is(err, ErrDeltaWithdrawn) {
+	if _, _, err := target.lockAuthorized(t.Context(), root, r.Descriptor(), &delta); !errors.Is(err, ErrDeltaWithdrawn) {
 		t.Fatal(err)
 	}
-	lock, err := target.lockAuthorized(root, r.Descriptor(), nil)
+	lock, _, err := target.lockAuthorized(t.Context(), root, r.Descriptor(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestChannelStateAndWithdrawal(t *testing.T) {
 	if _, err := accept(withdrawn); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := target.lockAuthorized(root, r.Descriptor(), nil); !errors.Is(err, ErrReleaseWithdrawn) {
+	if _, _, err := target.lockAuthorized(t.Context(), root, r.Descriptor(), nil); !errors.Is(err, ErrReleaseWithdrawn) {
 		t.Fatal(err)
 	}
 	if _, err := Provision(t.Context(), ProvisionOptions{InstallRoot: root, RemoteTarget: target}, nil); !errors.Is(err, ErrReleaseWithdrawn) {
@@ -285,6 +285,29 @@ func useTestServer(t *testing.T, server *httptest.Server) {
 	t.Cleanup(func() { packageClient = old; transport.CloseIdleConnections() })
 }
 
+func TestBaselineVersionTightened(t *testing.T) {
+	key := testChannel(t)
+	root := filepath.Join(t.TempDir(), "Runtime")
+	r := testRelease("r3")
+	if _, err := acceptChannel(t.Context(), root, testEnvelope(t, key, 1, r)); err != nil {
+		t.Fatal(err)
+	}
+	r.MinAppVersion = "0.5.0"
+	p, err := acceptChannel(t.Context(), root, testEnvelope(t, key, 2, r))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target := p.selectTarget("v0.4.0", r.Descriptor()); target != nil {
+		t.Fatal(target)
+	}
+	if err := (*ChannelTarget)(nil).checkAuthorized(WithAppVersion(t.Context(), "0.4.0"), root, r.Descriptor()); !errors.Is(err, ErrRuntimeIncompatible) {
+		t.Fatal("0.4.0 baseline bypassed 0.5.0 minimum", err)
+	}
+	if err := (*ChannelTarget)(nil).checkAuthorized(WithAppVersion(t.Context(), "0.5.0"), root, r.Descriptor()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestChannelHTTP(t *testing.T) {
 	key := testChannel(t)
 	raw := testEnvelope(t, key, 1, testRelease("r3"))
@@ -352,6 +375,7 @@ func TestChannelDisabledAndStateIntegrity(t *testing.T) {
 	}
 	for _, change := range []func(*channelState){
 		func(s *channelState) { s.Sequence++ },
+		func(s *channelState) { s.EnvelopeSHA256 = strings.Repeat("f", 64) },
 		func(s *channelState) { s.PayloadSHA256 = strings.Repeat("f", 64) },
 		func(s *channelState) { s.Envelope = testEnvelope(t, key, 2, r) },
 	} {

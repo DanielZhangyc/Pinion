@@ -217,13 +217,20 @@ func (p ChannelPayload) selectTarget(version string, baseline PackageDescriptor)
 	return target
 }
 
-func (t *ChannelTarget) authorize(p ChannelPayload, d PackageDescriptor, delta *ChannelDelta) error {
+func (t *ChannelTarget) authorize(p ChannelPayload, d PackageDescriptor, delta *ChannelDelta, version string) error {
 	// An embedded baseline may bootstrap before the first signed channel is available.
 	if t == nil && p.Sequence == 0 && delta == nil {
 		return nil
 	}
 	for _, r := range p.Releases {
-		if r.Descriptor() == d && (t == nil || r.compatible(t.version)) {
+		if r.Descriptor() == d {
+			if version == "" && t != nil {
+				version = t.version
+			}
+			v, err := stableVersion(version)
+			if err != nil || !r.compatible(v) {
+				return ErrRuntimeIncompatible
+			}
 			if delta != nil && !slices.Contains(r.Deltas, *delta) {
 				return ErrDeltaWithdrawn
 			}

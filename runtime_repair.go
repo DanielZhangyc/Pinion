@@ -60,9 +60,5 @@ func repairRuntimeLaunchCache(ctx context.Context) (result wine.CacheRepairResul
 		}
 		locks = append(locks, lock)
 	}
-	runtime, err := wine.Discover(ctx)
-	if err != nil {
-		return result, err
-	}
-	return runtime.RepairLaunchCache(ctx)
+	return wine.RepairInstalledLaunchCache(ctx)
 }

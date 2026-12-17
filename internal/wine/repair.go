@@ -23,6 +23,27 @@ type CacheRepairResult struct {
 	BackupPath string
 }
 
+// RepairInstalledLaunchCache runs under the caller's game locks.
+func RepairInstalledLaunchCache(ctx context.Context) (result CacheRepairResult, resultErr error) {
+	root, err := (ProvisionOptions{}).root()
+	if err != nil {
+		return result, err
+	}
+	if _, err := privateDirectory(root); err != nil {
+		return result, err
+	}
+	lock, err := lockInstall(root)
+	if err != nil {
+		return result, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
+	rt, err := Discover(ctx)
+	if err != nil {
+		return result, err
+	}
+	return rt.RepairLaunchCache(ctx)
+}
+
 // RepairLaunchCache quarantines only incomplete bundles belonging to this
 // validated loader. Wine recreates them on the next normal launch.
 func (r Runtime) RepairLaunchCache(ctx context.Context) (CacheRepairResult, error) {

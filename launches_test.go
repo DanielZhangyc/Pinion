@@ -15,6 +15,7 @@ import (
 	"pinion/internal/launch"
 	"pinion/internal/paths"
 	"pinion/internal/settings"
+	"pinion/internal/wine"
 )
 
 func TestLockIdleGames(t *testing.T) {
@@ -29,6 +30,29 @@ func TestLockIdleGames(t *testing.T) {
 	}
 	if _, err := lockIdleGames(t.Context()); !errors.Is(err, launch.ErrAlreadyRunning) {
 		t.Fatalf("third lock: %v", err)
+	}
+	runtimeRoot := filepath.Join(root, "Runtime")
+	if err := os.Mkdir(runtimeRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Join(runtimeRoot, "current")
+	if err := os.Symlink("missing", current); err != nil {
+		t.Fatal(err)
+	}
+	opts := wine.ProvisionOptions{LockIdleGames: lockIdleGames, ResourcesDir: t.TempDir()}
+	_, err = wine.Provision(t.Context(), opts, nil)
+	var damage *wine.RuntimeDamageError
+	if !errors.As(err, &damage) {
+		t.Fatal(err)
+	}
+	if _, err := wine.ResetAndProvision(t.Context(), opts, damage, nil); !errors.Is(err, launch.ErrAlreadyRunning) {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(runtimeRoot); err != nil || len(entries) != 1 || entries[0].Name() != "current" {
+		t.Fatal(entries, err)
+	}
+	if target, err := os.Readlink(current); err != nil || target != "missing" {
+		t.Fatal(target, err)
 	}
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)

@@ -102,7 +102,7 @@ func startLaunches(window *mygo.Window, screen *app.App, store *settings.Store, 
 	if store == nil {
 		return nil, errors.New("settings store is nil")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(wine.WithAppVersion(context.Background(), mygo.App.Version()))
 	l := &launches{window: window, screen: screen, ctx: ctx, store: store, games: make(map[string]*gameLaunch), onGames: onGames, graphicsSnapshot: graphicsSnapshot}
 	for _, game := range launchGames {
 		l.games[string(game.id)] = &gameLaunch{}

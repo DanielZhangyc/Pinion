@@ -47,7 +47,7 @@ func Discover(ctx context.Context) (Runtime, error) {
 	if err != nil {
 		return Runtime{}, err
 	}
-	return Open(ctx, filepath.Join(layout.Data, "Runtime", "current"))
+	return inspectCurrent(ctx, filepath.Join(layout.Data, "Runtime"))
 }
 
 // Open validates an explicitly selected runtime, including staged builds used by
@@ -361,7 +361,7 @@ func (r Runtime) Prepare(ctx context.Context, prefix string, opts LaunchOptions,
 				return unavailable
 			}
 		}
-		pending, err := Open(ctx, dir)
+		pending, err := openManaged(ctx, root, id)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

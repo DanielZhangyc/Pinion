@@ -59,6 +59,9 @@ func DiscoverAutomation(ctx context.Context) (Runtime, error) {
 		if err != nil {
 			return Runtime{}, fmt.Errorf("校验自动化 FineWine 运行环境：%w", err)
 		}
+		if err := checkCompatibility(ctx, filepath.Dir(rt.Root), rt); err != nil {
+			return Runtime{}, err
+		}
 		ok, err := rt.SupportsAutomationIPC()
 		if err != nil {
 			return Runtime{}, err
@@ -80,7 +83,7 @@ func discoverAutomationIn(ctx context.Context, runtimeRoot string) (Runtime, err
 		return Runtime{}, err
 	}
 	var currentID string
-	if current, err := Open(ctx, filepath.Join(runtimeRoot, "current")); err == nil {
+	if current, err := inspectCurrent(ctx, runtimeRoot); err == nil {
 		currentID = current.ID()
 		if ok, ipcErr := current.SupportsAutomationIPC(); ipcErr == nil && ok {
 			return current, nil
@@ -116,8 +119,8 @@ func discoverAutomationIn(ctx context.Context, runtimeRoot string) (Runtime, err
 		if err := ctx.Err(); err != nil {
 			return Runtime{}, err
 		}
-		rt, err := Open(ctx, filepath.Join(runtimeRoot, name))
-		if err != nil {
+		rt, err := openManaged(ctx, runtimeRoot, name)
+		if err != nil || rt.ID() != name {
 			continue
 		}
 		if ok, ipcErr := rt.SupportsAutomationIPC(); ipcErr == nil && ok {

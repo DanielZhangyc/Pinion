@@ -36,7 +36,7 @@ func startRuntimeSetup(window *mygo.Window, screen *app.App, onReady func()) err
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(wine.WithAppVersion(context.Background(), mygo.App.Version()))
 	r := &runtimeSetup{window: window, screen: screen, ctx: ctx, resources: resources, onReady: onReady}
 	window.OnClosed(cancel)
 	window.OnFocus(func() {
