@@ -152,6 +152,8 @@ func verifyFile(path, expected string, executable bool) (resultErr error) {
 }
 
 type LaunchOptions struct {
+	// GameLock is held by the launcher for cross-version prefix recovery.
+	GameLock   *os.File
 	Backend    string
 	FrameCap   int
 	MetalFX    string
@@ -331,6 +333,12 @@ func (r Runtime) Prepare(ctx context.Context, prefix string, opts LaunchOptions,
 		return fmt.Errorf("Wine 容器标记或后端无效，当前为 %q，需要 %s", configured.Backend, opts.Backend)
 	}
 	if id := configured.PendingRuntimeID; id != "" && id != r.id {
+		if opts.GameLock == nil {
+			return fmt.Errorf("Wine 容器尚未完成升级至 %q，请使用该版本重试；当前为 %q", id, r.id)
+		}
+		if err := syscall.Flock(int(opts.GameLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			return err
+		}
 		if err := idlePrefix(prefix); err != nil {
 			return err
 		}

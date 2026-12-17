@@ -42,6 +42,9 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 	// Simulate an existing 0.1.x user with finewine-26.3-1.2.5-r3 (no IPC) as current.
 	installRoot := filepath.Join(t.TempDir(), "Runtime")
 	oldDir := writeFakeRuntime(t, installRoot, "finewine-26.3-1.2.5-r3", false)
+	if err := os.Chmod(installRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("finewine-26.3-1.2.5-r3", filepath.Join(installRoot, "current")); err != nil {
 		t.Fatal(err)
 	}
@@ -100,6 +103,22 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 		t.Fatalf("Provision with missing resources = (%q, %v), want reuse", noRes.ID(), err)
 	}
 
+	t.Run("unsafe root", func(t *testing.T) {
+		root := t.TempDir()
+		backup := filepath.Join(root, ".install-backup")
+		if err := os.Mkdir(backup, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(root, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Provision(ctx, ProvisionOptions{InstallRoot: root, ResourcesDir: resources}, nil); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("unsafe root: %v", err)
+		}
+		if _, err := os.Stat(backup); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Run("cached archive and commit", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "Runtime")
 		downloads := filepath.Join(root, ".downloads")
@@ -132,6 +151,41 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 		if _, err := os.Stat(part); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)
 		}
+		for _, stage := range []string{"verifying", "ready"} {
+			t.Run(stage, func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "Runtime")
+				dir := filepath.Join(root, ".downloads")
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, filepath.Base(part))
+				body := archive
+				if stage == "verifying" {
+					body = make([]byte, len(body))
+				}
+				if err := os.WriteFile(path, body, 0600); err != nil {
+					t.Fatal(err)
+				}
+				local := opts
+				local.InstallRoot = root
+				rt, err := Provision(ctx, local, func(p ProvisionProgress) {
+					if p.Stage == stage && (stage == "ready" || p.Completed == 0) {
+						if err := os.Rename(path, path+".old"); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				})
+				if err == nil || (stage == "ready") != (rt.ID() == desc.ID) {
+					t.Errorf("unexpected result %v %v", rt, err)
+				}
+				if prefixFile(t, dir, filepath.Base(part)) != "replacement" {
+					t.Fatal("replacement lost")
+				}
+			})
+		}
 		if err := os.WriteFile(part, archive, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -160,9 +214,36 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 		if active, err := Open(ctx, filepath.Join(root, "current")); err != nil || active.ID() != desc.ID {
 			t.Fatalf("current after cleanup: %v %v", active, err)
 		}
+		if err := os.WriteFile(part, archive, 0600); err != nil {
+			t.Fatal(err)
+		}
+		other := filepath.Join(downloads, "other.tar.gz.part")
+		if err := os.WriteFile(other, []byte("paused"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stale := []string{filepath.Join(root, ".install-123"), filepath.Join(root, ".activate-123")}
+		for _, path := range stale {
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := Provision(ctx, opts, nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range append(stale, part) {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("not reclaimed %s: %v", path, err)
+			}
+		}
+		if prefixFile(t, downloads, filepath.Base(other)) != "paused" {
+			t.Fatal("other download lost")
+		}
 	})
 	t.Run("physical current", func(t *testing.T) {
 		root := t.TempDir()
+		if err := os.Chmod(root, 0700); err != nil {
+			t.Fatal(err)
+		}
 		old := writeFakeRuntime(t, root, "finewine-26.3-1.2.5-r3", false)
 		if err := os.Rename(old, filepath.Join(root, "current")); err != nil {
 			t.Fatal(err)
@@ -191,6 +272,9 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 	})
 	t.Run("interrupted move", func(t *testing.T) {
 		root := t.TempDir()
+		if err := os.Chmod(root, 0700); err != nil {
+			t.Fatal(err)
+		}
 		old := writeFakeRuntime(t, root, "r1", false)
 		if err := os.Symlink(filepath.Base(old), filepath.Join(root, ".migrate-current")); err != nil {
 			t.Fatal(err)

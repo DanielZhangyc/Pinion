@@ -109,10 +109,6 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		}
 		return resources, descriptor, nil
 	}
-	needsUpgrade := func(installed Runtime) bool {
-		_, descriptor, err := resolveDescriptor()
-		return err == nil && compareNatural(descriptor.ID, installed.ID()) > 0
-	}
 	report("checking", 0, 0)
 	current := filepath.Join(root, "current")
 	if _, err := os.Lstat(current); err == nil {
@@ -120,9 +116,10 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if err != nil {
 			return Runtime{}, fmt.Errorf("现有 FineWine 损坏，保留原文件以便检查：%w", err)
 		}
-		if !needsUpgrade(runtime) {
+		_, descriptor, descErr := resolveDescriptor()
+		if descErr != nil || compareNatural(descriptor.ID, runtime.ID()) <= 0 {
 			report("ready", 1, 1)
-			return runtime, nil
+			return runtime, cleanupReady(root, runtime, descriptor)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Runtime{}, err
@@ -144,17 +141,15 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return Runtime{}, err
 	}
-	if info, err := os.Lstat(root); err != nil {
+	if _, err := privateDirectory(root); err != nil {
 		return Runtime{}, err
-	} else if !info.IsDir() {
-		return Runtime{}, os.ErrPermission
 	}
 	root, err = filepath.EvalSymlinks(root)
 	if err != nil {
 		return Runtime{}, err
 	}
 	current = filepath.Join(root, "current")
-	lock, err := os.OpenFile(filepath.Join(root, ".install.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(root, ".install.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return Runtime{}, err
 	}
@@ -166,6 +161,9 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		return Runtime{}, err
 	}
 	if err := ctx.Err(); err != nil {
+		return Runtime{}, err
+	}
+	if _, err := privateDirectory(root); err != nil {
 		return Runtime{}, err
 	}
 	needed, err := migrationNeeded(root)
@@ -180,16 +178,8 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 			return Runtime{}, err
 		}
 	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
+	if err := cleanupStages(root); err != nil {
 		return Runtime{}, err
-	}
-	for _, entry := range entries {
-		if entry.IsDir() && (strings.HasPrefix(entry.Name(), ".install-") || strings.HasPrefix(entry.Name(), ".activate-")) {
-			if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
-				return Runtime{}, err
-			}
-		}
 	}
 	resources, descriptor, descErr := resolveDescriptor()
 	// Another process can finish between the initial read and acquiring the lock.
@@ -241,7 +231,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if descriptor.URL == "" {
 			return Runtime{}, errors.New("应用未包含 FineWine 安装包，且未配置固定版本下载地址")
 		}
-		downloads, file, err = openPart(root, descriptor)
+		downloads, file, err = openPart(root, descriptor, true)
 		if err != nil {
 			return Runtime{}, err
 		}
@@ -264,7 +254,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	}
 	if err := verifyPackage(ctx, file, descriptor, report); err != nil {
 		if downloads != nil && errors.Is(err, errPackageMismatch) {
-			if removeErr := downloads.Remove(filepath.Base(file.Name())); removeErr != nil {
+			if removeErr := removePart(downloads, file); removeErr != nil {
 				return Runtime{}, errors.Join(err, removeErr)
 			}
 			return Runtime{}, errors.New("FineWine 安装包校验失败，已清理损坏的下载缓存，请点击“重新准备”重新下载。")
@@ -298,9 +288,74 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	runtime.Root = version
 	report("ready", 1, 1)
 	if downloads != nil {
-		err = errors.Join(err, downloads.Remove(filepath.Base(file.Name())))
+		err = errors.Join(err, removePart(downloads, file))
 	}
 	return runtime, err
+}
+
+func cleanupStages(root string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && (strings.HasPrefix(entry.Name(), ".install-") || strings.HasPrefix(entry.Name(), ".activate-")) {
+			if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func cleanupReady(root string, rt Runtime, d PackageDescriptor) (resultErr error) {
+	// A pre-launcher installation has no install lock or interrupted installer.
+	lock, err := os.OpenFile(filepath.Join(root, ".install.lock"), os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil
+		}
+		return err
+	}
+	if _, err := privateDirectory(root); err != nil {
+		return err
+	}
+	if err := cleanupStages(root); err != nil {
+		return err
+	}
+	if d.ID != rt.ID() {
+		return nil
+	}
+	current, err := filepath.EvalSymlinks(filepath.Join(root, "current"))
+	if err != nil {
+		return err
+	}
+	if current != rt.Root {
+		return nil
+	}
+	downloads, file, err := openPart(root, d, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.Close(), downloads.Close()) }()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() != d.Size {
+		return nil
+	}
+	return removePart(downloads, file)
 }
 
 func activatePackage(root, id string) (activated bool, resultErr error) {
@@ -369,8 +424,18 @@ func validPackageURL(raw string) error {
 
 func verifyPackage(ctx context.Context, file *os.File, d PackageDescriptor, report func(string, int64, int64)) error {
 	report("verifying", 0, d.Size)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	hash := sha256.New()
-	reader := &packageReader{ctx: ctx, reader: io.NewSectionReader(file, 0, 1<<63-1), total: d.Size, report: func(done, total int64) { report("verifying", done, total) }}
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() != d.Size {
+		return errPackageMismatch
+	}
+	reader := &packageReader{ctx: ctx, reader: io.NewSectionReader(file, 0, d.Size), total: d.Size, report: func(done, total int64) { report("verifying", done, total) }}
 	n, err := io.Copy(hash, reader)
 	if err != nil {
 		return err
@@ -378,7 +443,11 @@ func verifyPackage(ctx context.Context, file *os.File, d PackageDescriptor, repo
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if n != d.Size || !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), d.SHA256) {
+	info, err = file.Stat()
+	if err != nil {
+		return err
+	}
+	if n != d.Size || info.Size() != d.Size || !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), d.SHA256) {
 		return errPackageMismatch
 	}
 	return nil

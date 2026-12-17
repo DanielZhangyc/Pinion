@@ -107,7 +107,7 @@ func TestPartProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := PackageDescriptor{SHA256: strings.Repeat("a", 64), Size: 3}
-	downloads, file, err := openPart(root, d)
+	downloads, file, err := openPart(root, d, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestPartProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	refuse := func() {
-		if _, _, err := openPart(root, d); !errors.Is(err, os.ErrPermission) {
+		if _, _, err := openPart(root, d, true); !errors.Is(err, os.ErrPermission) {
 			t.Fatal(err)
 		}
 	}
@@ -176,6 +176,38 @@ func TestVerifyPinnedHandle(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := checkSpace(root, 1<<62, 1<<62); err == nil || !strings.HasPrefix(err.Error(), "磁盘空间不足：") {
+		t.Fatal(err)
+	}
+}
+
+func TestOversizeAndFailedResume(t *testing.T) {
+	root := t.TempDir()
+	f, err := os.CreateTemp(root, "part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	d := PackageDescriptor{Size: 5}
+	if err := verifyPackage(t.Context(), f, d, func(_ string, n, total int64) {
+		if n > total {
+			t.Errorf("unbounded verify %d", n)
+		}
+	}); !errors.Is(err, errPackageMismatch) {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(2); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	d.URL = server.URL
+	err = downloadPackage(t.Context(), d, root, f, func(string, int64, int64) {})
+	if err == nil || !strings.Contains(err.Error(), "已保留已下载进度，可稍后继续准备。") {
+		t.Errorf("404: %v", err)
+	}
+	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
 }

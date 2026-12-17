@@ -382,6 +382,7 @@ func StartWithOptions(ctx context.Context, game download.GameID, downloadRoot st
 			return nil, err
 		}
 	}
+	wineOpts.GameLock = lock
 	if err := rt.Prepare(ctx, prefix, wineOpts, logFile); err != nil {
 		return nil, err
 	}

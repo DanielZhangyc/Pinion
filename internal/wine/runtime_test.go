@@ -258,7 +258,19 @@ func TestResumeThroughPendingRuntime(t *testing.T) {
 	before := prefixFile(t, prefix, "gryph-prefix.json")
 	managed := filepath.Join(root, "Runtime")
 	next := Runtime{Root: filepath.Join(managed, "r3"), id: "r3"}
-	opts := LaunchOptions{Backend: "dxmt"}
+	lock, err := os.Create(filepath.Join(root, "arknights-launch.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := lock.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	opts := LaunchOptions{Backend: "dxmt", GameLock: lock}
 	refused := func() {
 		err := next.Prepare(t.Context(), prefix, opts, nil)
 		if err == nil || !strings.Contains(err.Error(), "请先恢复 r2") || prefixFile(t, prefix, "gryph-prefix.json") != before {
@@ -306,6 +318,9 @@ fi
 		if err := os.WriteFile(filepath.Join(dir, "runtime.json"), data, 0644); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := next.Prepare(t.Context(), prefix, LaunchOptions{Backend: "dxmt"}, nil); err == nil || prefixFile(t, prefix, "gryph-prefix.json") != before {
+		t.Fatal("probe resumed pending migration")
 	}
 	if err := next.Prepare(t.Context(), prefix, opts, nil); err != nil {
 		t.Fatal(err)

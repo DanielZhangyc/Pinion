@@ -55,13 +55,31 @@ func privateDirectory(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
-func openPart(root string, d PackageDescriptor) (*os.Root, *os.File, error) {
+func removePart(downloads *os.Root, file *os.File) error {
+	name := filepath.Base(file.Name())
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	pathInfo, err := downloads.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, pathInfo) {
+		return os.ErrPermission
+	}
+	return downloads.Remove(name)
+}
+
+func openPart(root string, d PackageDescriptor, create bool) (*os.Root, *os.File, error) {
 	if _, err := privateDirectory(root); err != nil {
 		return nil, nil, err
 	}
 	dir := filepath.Join(root, ".downloads")
-	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, nil, err
+	if create {
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, nil, err
+		}
 	}
 	expected, err := privateDirectory(dir)
 	if err != nil {
@@ -81,7 +99,7 @@ func openPart(root string, d PackageDescriptor) (*os.Root, *os.File, error) {
 	name := strings.ToLower(d.SHA256) + ".tar.gz.part"
 	before, err := downloads.Lstat(name)
 	flags := os.O_RDWR | syscall.O_NOFOLLOW
-	if errors.Is(err, os.ErrNotExist) {
+	if create && errors.Is(err, os.ErrNotExist) {
 		flags |= os.O_CREATE | os.O_EXCL
 	} else if err != nil {
 		return nil, nil, errors.Join(err, downloads.Close())
@@ -129,10 +147,19 @@ func downloadPackage(ctx context.Context, d PackageDescriptor, root string, file
 		if syncErr != nil {
 			return errors.Join(err, syncErr)
 		}
-		if err == nil || !retry {
-			return err
+		if err == nil {
+			return nil
 		}
-		if attempt == 3 {
+		if !retry {
+			info, statErr := file.Stat()
+			if statErr != nil {
+				return errors.Join(err, statErr)
+			}
+			if info.Size() == 0 {
+				return err
+			}
+		}
+		if !retry || attempt == 3 {
 			return fmt.Errorf("下载 FineWine 运行环境失败（%w），已保留已下载进度，可稍后继续准备。", err)
 		}
 		select {
