@@ -191,21 +191,18 @@ func (r *runtimeSetup) mandatoryTarget(ctx context.Context, dir string, pinned *
 		return nil, nil
 	}
 	baseline, err := wine.ReadPackageDescriptor(filepath.Join(dir, wine.PackageDescriptorName))
-	if pinned != nil {
-		// Refresh the authorization watermark, but never replace a transfer
-		// with a different release or a baseline-only full download on error.
-		if err == nil {
-			_, err = r.channel(ctx, baseline)
-		}
-		return pinned, err
-	}
 	if err != nil {
+		if pinned != nil {
+			return pinned, err
+		}
 		// Provision permits an already installed runtime without a descriptor.
 		log.Printf("read runtime baseline: %v", err)
 		return nil, nil
 	}
-	if _, err := os.Lstat(filepath.Join(dir, baseline.Archive)); !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	if pinned == nil {
+		if _, err := os.Lstat(filepath.Join(dir, baseline.Archive)); !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
 	current, err := wine.Discover(ctx)
 	if err == nil && !current.OlderThan(baseline.ID) {
@@ -213,9 +210,13 @@ func (r *runtimeSetup) mandatoryTarget(ctx context.Context, dir string, pinned *
 	}
 	// Provision will surface S6 after selecting the release to reinstall.
 	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, wine.ErrRuntimeIncompatible) && !errors.Is(err, wine.ErrRuntimeDamaged) {
-		return nil, err
+		return pinned, err
 	}
 	target, err := r.channel(ctx, baseline)
+	if pinned != nil {
+		// Refresh authorization without replacing a pending transfer on failure.
+		return pinned, err
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -403,15 +404,19 @@ func (r *runtimeSetup) finish(optional bool, prior *wine.RuntimeDamageError, ins
 		return
 	}
 	s := app.RuntimeState{Stage: "failed", Message: progress.state.Message, Error: err.Error()}
-	if r.paused.target != r.target || progress.total > 0 {
+	if progress.total > 0 {
+		r.paused = pausedDownload{target: r.target, done: progress.downloaded, total: progress.total}
+	}
+	if r.paused.target != r.target || errors.Is(err, wine.ErrCorruptDownloadRemoved) {
 		r.paused = pausedDownload{}
+	}
+	resetFailed := prior != nil && progress.state.Stage == ""
+	if resetFailed {
+		s.Error = fmt.Sprintf("无法重置损坏的运行环境：%s", err)
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		s.Stage, s.Error = "paused", ""
-		if progress.total > 0 {
-			r.paused = pausedDownload{target: r.target, done: progress.downloaded, total: progress.total}
-		}
 		s.DoneBytes, s.TotalBytes = r.paused.done, r.paused.total
 	case errors.Is(err, errRosettaUnavailable):
 		s.Stage, s.Error = "rosetta", "点击“安装 Rosetta”，在终端中按 Apple 提示完成安装，再返回 Pinion。"
@@ -419,19 +424,18 @@ func (r *runtimeSetup) finish(optional bool, prior *wine.RuntimeDamageError, ins
 		r.target = nil
 		r.paused = pausedDownload{}
 		if optional {
-			r.publishUpdate(app.RuntimeUpdateState{Stage: "withdrawn", Error: err.Error()})
+			r.publishUpdate(app.RuntimeUpdateState{Stage: "withdrawn", Error: s.Error})
 			return
 		}
-	case prior != nil && progress.state.Stage == "":
+	case resetFailed:
 		r.damage = prior
-		s.Error = fmt.Sprintf("无法重置损坏的运行环境：%s", err)
 		if errors.Is(err, launch.ErrAlreadyRunning) || errors.Is(err, wine.ErrPrefixBusy) || errors.Is(err, wine.ErrProvisionBusy) {
 			s.Error = resetBlocked
 		}
 	case optional && errors.Is(err, wine.ErrCorruptDownloadRemoved):
 		s.Error = "运行环境更新包校验失败，已清理损坏的下载缓存，请点击“重试更新”重新下载。"
 	}
-	if prior == nil || progress.state.Stage != "" {
+	if !resetFailed {
 		errors.As(err, &r.damage)
 	}
 	s.Damaged = r.damage != nil

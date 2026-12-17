@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,6 +39,82 @@ func TestMandatorySelectionAfterDamageOrPause(t *testing.T) {
 		pinned := &wine.ChannelTarget{}
 		if target, err := r.mandatoryTarget(t.Context(), dir, pinned); err == nil || target != pinned {
 			t.Fatal("lost signed target after failed check", target, err)
+		}
+	})
+	t.Run("offline after competing install", func(t *testing.T) {
+		base := t.TempDir()
+		t.Setenv(paths.DataRootEnvironment, base)
+		root := filepath.Join(base, "Runtime")
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		lock, err := os.OpenFile(filepath.Join(root, ".install.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+		pinned := &wine.ChannelTarget{}
+		opts := wine.ProvisionOptions{ResourcesDir: dir, RemoteTarget: pinned}
+		got, err := wine.Provision(t.Context(), opts, nil)
+		if closeErr := lock.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if !errors.Is(err, wine.ErrProvisionBusy) {
+			t.Fatal(err)
+		}
+		setup := runtimeSetup{screen: app.New(), version: r.version, target: pinned}
+		setup.finish(false, nil, got, runtimeProgress{}, err)
+		if setup.target != pinned {
+			t.Fatal("lost signed target on busy lock")
+		}
+
+		version := filepath.Join(root, d.ID)
+		files := make(map[string]string)
+		for _, name := range []string{
+			"bin/wine", "bin/wineserver", "lib/libMoltenVK.dylib", "libexec/gst-plugin-scanner",
+			"lib/wine/x86_64-unix/wine", "lib/wine/x86_64-unix/ntdll.so", "lib/wine/x86_64-unix/winemac.so",
+			"lib/wine/x86_64-unix/winevulkan.so", "lib/wine/x86_64-unix/wineusb.so", "lib/wine/x86_64-unix/winemetal.so",
+			"lib/wine/x86_64-windows/ntdll.dll", "lib/wine/x86_64-windows/kernel32.dll", "lib/wine/x86_64-windows/wineboot.exe",
+			"lib/wine/x86_64-windows/reg.exe", "lib/wine/x86_64-windows/cmd.exe", "lib/wine/x86_64-windows/winevulkan.dll",
+			"lib/wine/x86_64-windows/ntoskrnl.exe", "lib/wine/x86_64-windows/lsass.exe", "lib/wine/x86_64-windows/wineusb.sys",
+			"lib/wine/x86_64-windows/d3d10core.dll", "lib/wine/x86_64-windows/d3d11.dll", "lib/wine/x86_64-windows/dxgi.dll",
+			"lib/wine/x86_64-windows/winemetal.dll",
+		} {
+			path := filepath.Join(version, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(name), 0700); err != nil {
+				t.Fatal(err)
+			}
+			files[name] = fmt.Sprintf("%x", sha256.Sum256([]byte(name)))
+		}
+		for _, name := range []string{"share/wine/nls", "lib/gstreamer-deps", "lib/gstreamer-1.0"} {
+			if err := os.MkdirAll(filepath.Join(version, name), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		manifest, err := json.Marshal(map[string]any{"schema": 1, "id": d.ID, "architecture": "x86_64", "backends": []string{"dxmt", "vulkan"}, "files": files})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(version, "runtime.json"), manifest, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(d.ID, filepath.Join(root, "current")); err != nil {
+			t.Fatal(err)
+		}
+		if current, err := wine.Discover(t.Context()); err != nil || current.ID() != d.ID {
+			t.Fatal(current, err)
+		}
+		opts.RemoteTarget, err = setup.mandatoryTarget(t.Context(), dir, setup.target)
+		if err != nil || opts.RemoteTarget != nil {
+			t.Fatalf("ready local runtime still requires channel: %v %v", opts.RemoteTarget, err)
+		}
+		if got, err := wine.Provision(t.Context(), opts, nil); err != nil || got.ID() != d.ID {
+			t.Fatal(got, err)
 		}
 	})
 	t.Run("damage", func(t *testing.T) {
@@ -105,6 +184,69 @@ func TestPauseAgainDuringPreflight(t *testing.T) {
 		r.finish(optional, nil, wine.Runtime{}, runtimeProgress{}, context.Canceled)
 		if r.remote.TotalBytes != 0 || r.state.TotalBytes != 0 {
 			t.Fatal("old progress carried into new target")
+		}
+	}
+}
+
+func TestRuntimePauseAfterFailedResume(t *testing.T) {
+	for _, optional := range []bool{false, true} {
+		t.Run(fmt.Sprintf("optional=%t", optional), func(t *testing.T) {
+			pinned := &wine.ChannelTarget{}
+			r := runtimeSetup{screen: app.New(), ctx: t.Context(), target: pinned}
+			if optional {
+				r.publish(app.RuntimeState{Stage: "ready", ID: "r3"})
+				r.publishUpdate(app.RuntimeUpdateState{Stage: "starting", ID: "r4"})
+			}
+			pause := func(done, total int64) {
+				t.Helper()
+				r.finish(optional, nil, wine.Runtime{}, runtimeProgress{}, context.Canceled)
+				stage, n, size := r.state.Stage, r.state.DoneBytes, r.state.TotalBytes
+				if optional {
+					stage, n, size = r.remote.Stage, r.remote.DoneBytes, r.remote.TotalBytes
+				}
+				if stage != "paused" || n != done || size != total || r.target != pinned {
+					t.Errorf("pause after retry: %s %d/%d, want %d/%d", stage, n, size, done, total)
+				}
+			}
+			r.finish(optional, nil, wine.Runtime{}, runtimeProgress{downloaded: 7, total: 100}, context.Canceled)
+			for _, done := range []int64{7, 13} {
+				var progress runtimeProgress
+				progress.accept(wine.ProvisionProgress{Stage: "downloading", Completed: done, Total: 100}, time.Now())
+				r.finish(optional, nil, wine.Runtime{}, progress, errors.New("HTTP 404"))
+				pause(done, 100)
+				r.finish(optional, nil, wine.Runtime{}, runtimeProgress{}, wine.ErrChannelRollback)
+				pause(done, 100)
+			}
+			r.finish(optional, nil, wine.Runtime{}, runtimeProgress{downloaded: 100, total: 100}, wine.ErrCorruptDownloadRemoved)
+			pause(0, 0)
+			r.finish(optional, nil, wine.Runtime{}, runtimeProgress{downloaded: 7, total: 100}, context.Canceled)
+			r.finish(optional, nil, wine.Runtime{}, runtimeProgress{}, wine.ErrCorruptDownloadRemoved)
+			pause(0, 0)
+		})
+	}
+}
+
+func TestRuntimeResetFailureReleasesInvalidTarget(t *testing.T) {
+	for _, optional := range []bool{false, true} {
+		for _, cause := range []error{wine.ErrReleaseWithdrawn, wine.ErrRuntimeIncompatible} {
+			r := runtimeSetup{screen: app.New(), ctx: t.Context(), target: &wine.ChannelTarget{}}
+			prior := &wine.RuntimeDamageError{Kind: wine.DamageCurrent, TargetID: "r4", Reason: os.ErrInvalid}
+			if optional {
+				prior.Kind = wine.DamageVersion
+				r.publish(app.RuntimeState{Stage: "ready", ID: "r3"})
+			}
+			r.finish(optional, prior, wine.Runtime{}, runtimeProgress{}, cause)
+			want := "无法重置损坏的运行环境：" + cause.Error()
+			if r.target != nil || r.damage != nil || r.screen.RuntimeReady() != optional {
+				t.Fatalf("invalid target retained or readiness changed: %v %v", r.state, r.remote)
+			}
+			if optional {
+				if r.remote.Stage != "withdrawn" || r.remote.Error != want {
+					t.Errorf("optional reset: %v, want %q", r.remote, want)
+				}
+			} else if r.state.Stage != "failed" || r.state.Error != want {
+				t.Errorf("mandatory reset: %v, want %q", r.state, want)
+			}
 		}
 	}
 }
