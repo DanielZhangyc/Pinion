@@ -16,7 +16,29 @@ import (
 var errObjectNotFound = errors.New("HTTP 404")
 var ErrCorruptDownloadRemoved = errors.New("FineWine 安装包校验失败，已清理损坏的下载缓存，请点击“重新准备”重新下载。")
 
-func selectDelta(ctx context.Context, root string, active Runtime, target *ChannelTarget, marker string) (*ChannelDelta, error) {
+// The saved channel identifies an interrupted transfer, never a new download.
+func interruptedDelta(ctx context.Context, root string, active Runtime, baseline PackageDescriptor) (bool, error) {
+	channel, err := lockChannel(root)
+	if err != nil {
+		return false, err
+	}
+	_, p, err := readChannelState(root)
+	if err := errors.Join(err, channel.Close()); err != nil || p.Sequence == 0 {
+		return false, err
+	}
+	version, err := stableVersion(appVersion(ctx))
+	if err != nil {
+		return false, err
+	}
+	target := p.selectTarget(version, baseline)
+	if target == nil {
+		return false, nil
+	}
+	delta, err := selectDelta(ctx, root, active, target, true)
+	return delta != nil, err
+}
+
+func selectDelta(ctx context.Context, root string, active Runtime, target *ChannelTarget, resumeOnly bool) (*ChannelDelta, error) {
 	if active.ID() == "" {
 		return nil, nil
 	}
@@ -30,6 +52,8 @@ func selectDelta(ctx context.Context, root string, active Runtime, target *Chann
 	if delta == nil {
 		return nil, nil
 	}
+	d := target.release.Descriptor()
+	marker := filepath.Join(root, ".full-"+d.SHA256)
 	if info, err := os.Lstat(marker); err == nil {
 		if !info.Mode().IsRegular() {
 			return nil, os.ErrPermission
@@ -37,6 +61,12 @@ func selectDelta(ctx context.Context, root string, active Runtime, target *Chann
 		return nil, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	if resumeOnly {
+		size, err := downloadPartSize(root, transferDescriptor(d, delta))
+		if err != nil || size == 0 {
+			return nil, err
+		}
 	}
 	source, err := inspectCurrent(ctx, root, "")
 	if errors.Is(err, ErrRuntimeIncompatible) {
@@ -66,22 +96,29 @@ func selectDelta(ctx context.Context, root string, active Runtime, target *Chann
 	if digest != delta.FromManifestSHA256 {
 		return nil, nil
 	}
-	d := target.release.Descriptor()
-	downloads, part, err := openPart(root, d, false)
-	if errors.Is(err, os.ErrNotExist) {
-		return delta, nil
-	}
+	size, err := downloadPartSize(root, d)
 	if err != nil {
 		return nil, err
 	}
-	info, err := part.Stat()
-	if err := errors.Join(err, part.Close(), downloads.Close()); err != nil {
-		return nil, err
-	}
-	if info.Size() <= d.Size && d.Size-info.Size() < delta.Size {
+	if size <= d.Size && d.Size-size < delta.Size {
 		return nil, nil
 	}
 	return delta, nil
+}
+
+func downloadPartSize(root string, d PackageDescriptor) (int64, error) {
+	downloads, part, err := openPart(root, d, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	info, err := part.Stat()
+	if err := errors.Join(err, part.Close(), downloads.Close()); err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
 }
 
 func rememberFull(path string) error {

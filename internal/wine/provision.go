@@ -51,6 +51,8 @@ type ProvisionOptions struct {
 	LockIdleGames func(context.Context) (func() error, error)
 	// RemoteTarget selects a signed remote package and bypasses bundled archives.
 	RemoteTarget *ChannelTarget
+	// ChannelError prevents a failed startup check from replacing a paused delta with the baseline.
+	ChannelError error
 }
 
 type ProvisionProgress struct {
@@ -284,9 +286,14 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	marker := filepath.Join(root, ".full-"+descriptor.SHA256)
 	var delta *ChannelDelta
 	if retryErr == nil && options.RemoteTarget != nil {
-		delta, err = selectDelta(ctx, root, active, options.RemoteTarget, marker)
+		delta, err = selectDelta(ctx, root, active, options.RemoteTarget, false)
 		if err != nil {
 			return Runtime{}, err
+		}
+	} else if retryErr == nil && remote && options.ChannelError != nil && active.ID() != "" {
+		interrupted, err := interruptedDelta(ctx, root, active, descriptor)
+		if interrupted || err != nil {
+			return Runtime{}, errors.Join(options.ChannelError, err)
 		}
 	}
 	if delta != nil && retryErr == nil {

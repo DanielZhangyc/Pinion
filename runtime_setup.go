@@ -186,44 +186,50 @@ func (r *runtimeSetup) checked(generation uint64, target *wine.ChannelTarget, er
 	}
 }
 
-func (r *runtimeSetup) mandatoryTarget(ctx context.Context, dir string, pinned *wine.ChannelTarget) (*wine.ChannelTarget, error) {
+func (r *runtimeSetup) mandatoryTarget(ctx context.Context, opts *wine.ProvisionOptions) error {
 	if r.dev {
-		return nil, nil
+		opts.RemoteTarget = nil
+		return nil
 	}
-	baseline, err := wine.ReadPackageDescriptor(filepath.Join(dir, wine.PackageDescriptorName))
+	baseline, err := wine.ReadPackageDescriptor(filepath.Join(opts.ResourcesDir, wine.PackageDescriptorName))
 	if err != nil {
-		if pinned != nil {
-			return pinned, err
+		if opts.RemoteTarget != nil {
+			return err
 		}
 		// Provision permits an already installed runtime without a descriptor.
 		log.Printf("read runtime baseline: %v", err)
-		return nil, nil
+		return nil
 	}
-	if pinned == nil {
-		if _, err := os.Lstat(filepath.Join(dir, baseline.Archive)); !errors.Is(err, os.ErrNotExist) {
-			return nil, err
+	if opts.RemoteTarget == nil {
+		if _, err := os.Lstat(filepath.Join(opts.ResourcesDir, baseline.Archive)); !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	current, err := wine.Discover(ctx)
 	if err == nil && !current.OlderThan(baseline.ID) {
-		return nil, nil
+		opts.RemoteTarget = nil
+		return nil
 	}
 	// Provision will surface S6 after selecting the release to reinstall.
 	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, wine.ErrRuntimeIncompatible) && !errors.Is(err, wine.ErrRuntimeDamaged) {
-		return pinned, err
+		return err
 	}
 	target, err := r.channel(ctx, baseline)
-	if pinned != nil {
+	if opts.RemoteTarget != nil {
 		// Refresh authorization without replacing a pending transfer on failure.
-		return pinned, err
+		return err
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 		log.Printf("check runtime before preparation: %v", err)
 	}
-	return target, nil
+	// Only Provision can distinguish a first install from a resumed delta
+	// under the same install lock that protects the download.
+	opts.ChannelError = err
+	opts.RemoteTarget = target
+	return nil
 }
 
 func (r *runtimeSetup) act() {
@@ -357,7 +363,7 @@ func (r *runtimeSetup) run(optional bool, prior *wine.RuntimeDamageError) {
 			if !optional {
 				err = checkTranslation(ctx)
 				if err == nil {
-					opts.RemoteTarget, err = r.mandatoryTarget(ctx, opts.ResourcesDir, opts.RemoteTarget)
+					err = r.mandatoryTarget(ctx, &opts)
 				}
 			}
 			if err == nil {

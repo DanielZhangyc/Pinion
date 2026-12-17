@@ -32,13 +32,15 @@ func TestMandatorySelectionAfterDamageOrPause(t *testing.T) {
 	}
 	// An invalid app version guarantees that no request leaves the test.
 	r := runtimeSetup{version: "invalid"}
-	if target, err := r.mandatoryTarget(t.Context(), dir, nil); err != nil || target != nil {
-		t.Fatal("cold fallback", target, err)
+	opts := wine.ProvisionOptions{ResourcesDir: dir}
+	if err := r.mandatoryTarget(t.Context(), &opts); err != nil || opts.RemoteTarget != nil || opts.ChannelError == nil {
+		t.Fatal("cold fallback", opts, err)
 	}
 	t.Run("pinned", func(t *testing.T) {
 		pinned := &wine.ChannelTarget{}
-		if target, err := r.mandatoryTarget(t.Context(), dir, pinned); err == nil || target != pinned {
-			t.Fatal("lost signed target after failed check", target, err)
+		opts := wine.ProvisionOptions{ResourcesDir: dir, RemoteTarget: pinned}
+		if err := r.mandatoryTarget(t.Context(), &opts); err == nil || opts.RemoteTarget != pinned {
+			t.Fatal("lost signed target after failed check", opts, err)
 		}
 	})
 	t.Run("offline after competing install", func(t *testing.T) {
@@ -70,46 +72,12 @@ func TestMandatorySelectionAfterDamageOrPause(t *testing.T) {
 			t.Fatal("lost signed target on busy lock")
 		}
 
-		version := filepath.Join(root, d.ID)
-		files := make(map[string]string)
-		for _, name := range []string{
-			"bin/wine", "bin/wineserver", "lib/libMoltenVK.dylib", "libexec/gst-plugin-scanner",
-			"lib/wine/x86_64-unix/wine", "lib/wine/x86_64-unix/ntdll.so", "lib/wine/x86_64-unix/winemac.so",
-			"lib/wine/x86_64-unix/winevulkan.so", "lib/wine/x86_64-unix/wineusb.so", "lib/wine/x86_64-unix/winemetal.so",
-			"lib/wine/x86_64-windows/ntdll.dll", "lib/wine/x86_64-windows/kernel32.dll", "lib/wine/x86_64-windows/wineboot.exe",
-			"lib/wine/x86_64-windows/reg.exe", "lib/wine/x86_64-windows/cmd.exe", "lib/wine/x86_64-windows/winevulkan.dll",
-			"lib/wine/x86_64-windows/ntoskrnl.exe", "lib/wine/x86_64-windows/lsass.exe", "lib/wine/x86_64-windows/wineusb.sys",
-			"lib/wine/x86_64-windows/d3d10core.dll", "lib/wine/x86_64-windows/d3d11.dll", "lib/wine/x86_64-windows/dxgi.dll",
-			"lib/wine/x86_64-windows/winemetal.dll",
-		} {
-			path := filepath.Join(version, name)
-			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte(name), 0700); err != nil {
-				t.Fatal(err)
-			}
-			files[name] = fmt.Sprintf("%x", sha256.Sum256([]byte(name)))
-		}
-		for _, name := range []string{"share/wine/nls", "lib/gstreamer-deps", "lib/gstreamer-1.0"} {
-			if err := os.MkdirAll(filepath.Join(version, name), 0700); err != nil {
-				t.Fatal(err)
-			}
-		}
-		manifest, err := json.Marshal(map[string]any{"schema": 1, "id": d.ID, "architecture": "x86_64", "backends": []string{"dxmt", "vulkan"}, "files": files})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(version, "runtime.json"), manifest, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(d.ID, filepath.Join(root, "current")); err != nil {
-			t.Fatal(err)
-		}
+		writeSetupRuntime(t, root, d.ID)
 		if current, err := wine.Discover(t.Context()); err != nil || current.ID() != d.ID {
 			t.Fatal(current, err)
 		}
-		opts.RemoteTarget, err = setup.mandatoryTarget(t.Context(), dir, setup.target)
+		opts.RemoteTarget = setup.target
+		err = setup.mandatoryTarget(t.Context(), &opts)
 		if err != nil || opts.RemoteTarget != nil {
 			t.Fatalf("ready local runtime still requires channel: %v %v", opts.RemoteTarget, err)
 		}
@@ -124,13 +92,53 @@ func TestMandatorySelectionAfterDamageOrPause(t *testing.T) {
 		if err := os.Symlink("missing", filepath.Join(root, "Runtime", "current")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.mandatoryTarget(t.Context(), dir, nil); err != nil {
+		opts := wine.ProvisionOptions{ResourcesDir: dir}
+		if err := r.mandatoryTarget(t.Context(), &opts); err != nil {
 			t.Fatal("damage short-circuited channel selection", err)
 		}
-		if _, err := wine.Provision(t.Context(), wine.ProvisionOptions{ResourcesDir: dir}, nil); !errors.Is(err, wine.ErrRuntimeDamaged) {
+		if _, err := wine.Provision(t.Context(), opts, nil); !errors.Is(err, wine.ErrRuntimeDamaged) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func writeSetupRuntime(t *testing.T, root, id string) {
+	t.Helper()
+	version := filepath.Join(root, id)
+	files := make(map[string]string)
+	for _, name := range []string{
+		"bin/wine", "bin/wineserver", "lib/libMoltenVK.dylib", "libexec/gst-plugin-scanner",
+		"lib/wine/x86_64-unix/wine", "lib/wine/x86_64-unix/ntdll.so", "lib/wine/x86_64-unix/winemac.so",
+		"lib/wine/x86_64-unix/winevulkan.so", "lib/wine/x86_64-unix/wineusb.so", "lib/wine/x86_64-unix/winemetal.so",
+		"lib/wine/x86_64-windows/ntdll.dll", "lib/wine/x86_64-windows/kernel32.dll", "lib/wine/x86_64-windows/wineboot.exe",
+		"lib/wine/x86_64-windows/reg.exe", "lib/wine/x86_64-windows/cmd.exe", "lib/wine/x86_64-windows/winevulkan.dll",
+		"lib/wine/x86_64-windows/ntoskrnl.exe", "lib/wine/x86_64-windows/lsass.exe", "lib/wine/x86_64-windows/wineusb.sys",
+		"lib/wine/x86_64-windows/d3d10core.dll", "lib/wine/x86_64-windows/d3d11.dll", "lib/wine/x86_64-windows/dxgi.dll",
+		"lib/wine/x86_64-windows/winemetal.dll",
+		"share/wine/mono/mono", "share/wine/gecko/gecko", "lib/gstreamer-deps/deps", "lib/gstreamer-1.0/gst",
+	} {
+		path := filepath.Join(version, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		files[name] = fmt.Sprintf("%x", sha256.Sum256([]byte(name)))
+	}
+	if err := os.MkdirAll(filepath.Join(version, "share/wine/nls"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := json.Marshal(map[string]any{"schema": 1, "id": id, "architecture": "x86_64", "backends": []string{"dxmt", "vulkan"}, "files": files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(version, "runtime.json"), manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(id, filepath.Join(root, "current")); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestOptionalCurrentDamageDisablesLaunch(t *testing.T) {
