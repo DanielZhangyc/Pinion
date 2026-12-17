@@ -14,7 +14,7 @@ func (a *App) RuntimeRepairAvailable() bool {
 }
 
 func (a *App) runtimeRepairBlocked() string {
-	if a.runtime.Stage != "ready" {
+	if a.runtime.Stage != "ready" || a.runtime.Update.Busy() {
 		return "请先完成运行环境准备。"
 	}
 	for _, game := range []string{"arknights", "arknights-bilibili", "endfield"} {
