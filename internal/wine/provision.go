@@ -173,12 +173,18 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if _, err := privateDirectory(root); err != nil {
 		return Runtime{}, err
 	}
-	if options.RemoteTarget != nil {
-		channelLock, err := options.RemoteTarget.lockAuthorized(root, nil)
-		if err != nil {
+	resources, descriptor, descErr := resolveDescriptor()
+	archive := filepath.Join(resources, descriptor.Archive)
+	var info os.FileInfo
+	if descErr == nil && options.RemoteTarget == nil {
+		info, err = os.Lstat(archive)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return Runtime{}, err
 		}
-		if err := channelLock.Close(); err != nil {
+	}
+	remote := info == nil && descriptor.URL != ""
+	if remote {
+		if err := options.RemoteTarget.checkAuthorized(root, descriptor); err != nil {
 			return Runtime{}, err
 		}
 	}
@@ -207,7 +213,6 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if err := cleanupStages(root, active.Root); err != nil {
 		return Runtime{}, err
 	}
-	resources, descriptor, descErr := resolveDescriptor()
 	if active.ID() != "" && (descErr != nil || compareNatural(descriptor.ID, active.ID()) <= 0) {
 		report("ready", 1, 1)
 		return active, nil
@@ -227,7 +232,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if err := ctx.Err(); err != nil {
 			return Runtime{}, err
 		}
-		activated, err := options.activate(ctx, root, descriptor.ID, "")
+		activated, err := options.activate(ctx, root, descriptor, remote, "")
 		if !activated {
 			return Runtime{}, err
 		}
@@ -241,14 +246,9 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		return Runtime{}, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(stage)) }()
-	archive := filepath.Join(resources, descriptor.Archive)
 	var file *os.File
 	var downloads *os.Root
-	var info os.FileInfo
-	if options.RemoteTarget == nil {
-		info, err = os.Lstat(archive)
-	}
-	if options.RemoteTarget != nil || errors.Is(err, os.ErrNotExist) {
+	if info == nil {
 		if descriptor.URL == "" {
 			return Runtime{}, errors.New("应用未包含 FineWine 安装包，且未配置固定版本下载地址")
 		}
@@ -260,8 +260,6 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 			return Runtime{}, err
 		}
 		defer func() { resultErr = errors.Join(resultErr, downloads.Close()) }()
-	} else if err != nil {
-		return Runtime{}, err
 	} else if !info.Mode().IsRegular() {
 		return Runtime{}, errors.New("FineWine 安装包必须是普通文件")
 	} else {
@@ -272,7 +270,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	}
 	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	if downloads != nil {
-		if err := downloadPackage(ctx, descriptor, root, file, report); err != nil {
+		if err := downloadPackage(ctx, descriptor, root, file, report, options.RemoteTarget); err != nil {
 			return Runtime{}, err
 		}
 	}
@@ -302,7 +300,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if err := ctx.Err(); err != nil {
 		return Runtime{}, err
 	}
-	activated, err := options.activate(ctx, root, descriptor.ID, payload)
+	activated, err := options.activate(ctx, root, descriptor, remote, payload)
 	if !activated {
 		return Runtime{}, err
 	}
@@ -431,9 +429,10 @@ func cleanupReady(root string, rt Runtime, d PackageDescriptor) (resultErr error
 	return removePart(downloads, file)
 }
 
-func (o ProvisionOptions) activate(ctx context.Context, root, id, payload string) (activated bool, resultErr error) {
-	if o.RemoteTarget != nil {
-		lock, err := o.RemoteTarget.lockAuthorized(root, nil)
+func (o ProvisionOptions) activate(ctx context.Context, root string, d PackageDescriptor, remote bool, payload string) (activated bool, resultErr error) {
+	id := d.ID
+	if remote {
+		lock, err := o.RemoteTarget.lockAuthorized(root, d, nil)
 		if err != nil {
 			return false, err
 		}

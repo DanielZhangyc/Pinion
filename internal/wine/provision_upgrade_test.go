@@ -85,6 +85,51 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 		if _, err := Provision(ctx, opts, nil); !errors.Is(err, ErrReleaseWithdrawn) {
 			t.Fatal(err)
 		}
+		light := ProvisionOptions{InstallRoot: root, ResourcesDir: t.TempDir()}
+		raw, err := json.Marshal(r.Descriptor())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(light.ResourcesDir, PackageDescriptorName), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Provision(ctx, light, nil); !errors.Is(err, ErrReleaseWithdrawn) {
+			t.Fatalf("cached baseline revived: %v", err)
+		}
+		offlineRoot := filepath.Join(t.TempDir(), "Runtime")
+		if _, err := acceptChannel(ctx, offlineRoot, testEnvelope(t, key, 2)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Provision(ctx, ProvisionOptions{InstallRoot: offlineRoot, ResourcesDir: resources}, nil); err != nil {
+			t.Fatalf("offline install: %v", err)
+		}
+		light.InstallRoot = offlineRoot
+		if rt, err := Provision(ctx, light, nil); err != nil || rt.ID() != r.ID {
+			t.Fatalf("offline ready: %v %v", rt, err)
+		}
+		if err := os.Remove(filepath.Join(offlineRoot, "current")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Provision(ctx, light, nil); !errors.Is(err, ErrReleaseWithdrawn) {
+			t.Fatalf("unpublished version revived: %v", err)
+		}
+		light.InstallRoot = filepath.Join(t.TempDir(), "Runtime")
+		if err := os.MkdirAll(filepath.Join(light.InstallRoot, ".downloads"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(light.InstallRoot, ".downloads", filepath.Base(part)), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Provision(ctx, light, func(p ProvisionProgress) {
+			if p.Stage == "extracting" && p.Completed == 0 {
+				if _, err := acceptChannel(ctx, light.InstallRoot, testEnvelope(t, key, 2)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		if !errors.Is(err, ErrReleaseWithdrawn) {
+			t.Fatalf("baseline withdrawal at commit: %v", err)
+		}
 		if _, err := acceptChannel(ctx, root, testEnvelope(t, key, 3, r)); err != nil {
 			t.Fatal(err)
 		}

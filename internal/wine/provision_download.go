@@ -123,7 +123,7 @@ func openPart(root string, d PackageDescriptor, create bool) (*os.Root, *os.File
 	return downloads, f, nil
 }
 
-func downloadPackage(ctx context.Context, d PackageDescriptor, root string, file *os.File, report func(string, int64, int64)) error {
+func downloadPackage(ctx context.Context, d PackageDescriptor, root string, file *os.File, report func(string, int64, int64), target *ChannelTarget) error {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -139,6 +139,9 @@ func downloadPackage(ctx context.Context, d PackageDescriptor, root string, file
 			return err
 		}
 		report("downloading", offset, d.Size)
+		if err := target.checkAuthorized(root, d); err != nil {
+			return err
+		}
 		retry, err := downloadAttempt(ctx, d, root, file, offset, report, time.Minute)
 		syncErr := file.Sync()
 		if ctx.Err() != nil {

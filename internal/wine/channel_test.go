@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 )
@@ -177,10 +178,10 @@ func TestChannelStateAndWithdrawal(t *testing.T) {
 	if _, err := accept(testEnvelope(t, key, 3, r)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := target.lockAuthorized(root, &delta); !errors.Is(err, ErrDeltaWithdrawn) {
+	if _, err := target.lockAuthorized(root, r.Descriptor(), &delta); !errors.Is(err, ErrDeltaWithdrawn) {
 		t.Fatal(err)
 	}
-	lock, err := target.lockAuthorized(root, nil)
+	lock, err := target.lockAuthorized(root, r.Descriptor(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +195,7 @@ func TestChannelStateAndWithdrawal(t *testing.T) {
 	if _, err := accept(withdrawn); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := target.lockAuthorized(root, nil); !errors.Is(err, ErrReleaseWithdrawn) {
+	if _, err := target.lockAuthorized(root, r.Descriptor(), nil); !errors.Is(err, ErrReleaseWithdrawn) {
 		t.Fatal(err)
 	}
 	if _, err := Provision(t.Context(), ProvisionOptions{InstallRoot: root, RemoteTarget: target}, nil); !errors.Is(err, ErrReleaseWithdrawn) {
@@ -237,6 +238,53 @@ func TestChannelStateAndWithdrawal(t *testing.T) {
 	}
 }
 
+func TestWithdrawBeforeRange(t *testing.T) {
+	key := testChannel(t)
+	root := filepath.Join(t.TempDir(), "Runtime")
+	r := testRelease("r3")
+	p, err := acceptChannel(t.Context(), root, testEnvelope(t, key, 1, r))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withdraw := testEnvelope(t, key, 2)
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if requests.Add(1) > 1 {
+			http.NotFound(w, req)
+			return
+		}
+		w.Header().Set("Content-Length", "100")
+		if _, err := io.WriteString(w, "partial"); err != nil {
+			t.Error(err)
+		}
+		w.(http.Flusher).Flush()
+		if _, err := acceptChannel(t.Context(), root, withdraw); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	useTestServer(t, server)
+	_, err = Provision(t.Context(), ProvisionOptions{InstallRoot: root, RemoteTarget: p.selectTarget("v0.4.0", PackageDescriptor{})}, nil)
+	if !errors.Is(err, ErrReleaseWithdrawn) || requests.Load() != 1 {
+		t.Fatalf("requests=%d err=%v", requests.Load(), err)
+	}
+	if got := prefixFile(t, filepath.Join(root, ".downloads"), r.SHA256+".tar.gz.part"); got != "partial" {
+		t.Fatalf("partial %q", got)
+	}
+}
+
+func useTestServer(t *testing.T, server *httptest.Server) {
+	transport := packageClient.Transport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	old := packageClient
+	packageClient = &http.Client{Transport: transport, CheckRedirect: old.CheckRedirect}
+	t.Cleanup(func() { packageClient = old; transport.CloseIdleConnections() })
+}
+
 func TestChannelHTTP(t *testing.T) {
 	key := testChannel(t)
 	raw := testEnvelope(t, key, 1, testRelease("r3"))
@@ -263,15 +311,7 @@ func TestChannelHTTP(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			transport := packageClient.Transport.(*http.Transport).Clone()
-			transport.Proxy = nil
-			transport.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
-			}
-			old := packageClient
-			packageClient = &http.Client{Transport: transport, CheckRedirect: old.CheckRedirect}
-			defer func() { packageClient = old; transport.CloseIdleConnections() }()
+			useTestServer(t, server)
 			root := filepath.Join(t.TempDir(), "Runtime")
 			for _, version := range []string{"", "0.4.0"} {
 				if _, err := CheckChannel(t.Context(), root, version != "", version, PackageDescriptor{}); !errors.Is(err, ErrChannelDisabled) {

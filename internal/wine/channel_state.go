@@ -174,17 +174,25 @@ func CheckChannel(ctx context.Context, root string, dev bool, appVersion string,
 }
 
 // Caller holds the install lock and retains the returned lock through the commit.
-func (t ChannelTarget) lockAuthorized(root string, delta *ChannelDelta) (*os.File, error) {
+func (t *ChannelTarget) lockAuthorized(root string, d PackageDescriptor, delta *ChannelDelta) (*os.File, error) {
 	lock, err := lockChannel(root)
 	if err != nil {
 		return nil, err
 	}
 	_, p, err := readChannelState(root)
 	if err == nil {
-		err = t.authorize(p, delta)
+		err = t.authorize(p, d, delta)
 	}
 	if err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
 	return lock, nil
+}
+
+func (t *ChannelTarget) checkAuthorized(root string, d PackageDescriptor) error {
+	lock, err := t.lockAuthorized(root, d, nil)
+	if err != nil {
+		return err
+	}
+	return lock.Close()
 }
