@@ -465,7 +465,7 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 		if err := os.Mkdir(backup, 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(root, 0755); err != nil {
+		if err := os.Chmod(root, 0775); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Provision(ctx, ProvisionOptions{InstallRoot: root, ResourcesDir: resources}, nil); !errors.Is(err, os.ErrPermission) {

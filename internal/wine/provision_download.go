@@ -44,12 +44,25 @@ func checkSpace(root string, remaining, unpacked int64) error {
 	return nil
 }
 
-func privateDirectory(path string) (os.FileInfo, error) {
+// Older installations created Runtime with 0755. Only its owner may write.
+func managedDirectory(path string) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode() != os.ModeDir|0700 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+	mode := info.Mode()
+	if mode&^os.ModePerm != os.ModeDir || mode.Perm()&0700 != 0700 || mode.Perm()&0022 != 0 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: os.ErrPermission}
+	}
+	return info, nil
+}
+
+func privateDirectory(path string) (os.FileInfo, error) {
+	info, err := managedDirectory(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Perm() != 0700 {
 		return nil, &os.PathError{Op: "stat", Path: path, Err: os.ErrPermission}
 	}
 	return info, nil
@@ -72,7 +85,7 @@ func removePart(downloads *os.Root, file *os.File) error {
 }
 
 func openPart(root string, d PackageDescriptor, create bool) (*os.Root, *os.File, error) {
-	if _, err := privateDirectory(root); err != nil {
+	if _, err := managedDirectory(root); err != nil {
 		return nil, nil, err
 	}
 	dir := filepath.Join(root, ".downloads")

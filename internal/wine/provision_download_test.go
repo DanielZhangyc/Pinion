@@ -127,7 +127,11 @@ func TestPartProtection(t *testing.T) {
 		}
 	}
 	for path, mode := range map[string]os.FileMode{root: 0700, filepath.Dir(part): 0700, part: 0600} {
-		if err := os.Chmod(path, mode|0044); err != nil {
+		extra := os.FileMode(0044)
+		if path == root {
+			extra = 0022
+		}
+		if err := os.Chmod(path, mode|extra); err != nil {
 			t.Fatal(err)
 		}
 		refuse()

@@ -29,7 +29,7 @@ func RepairInstalledLaunchCache(ctx context.Context) (result CacheRepairResult, 
 	if err != nil {
 		return result, err
 	}
-	if _, err := privateDirectory(root); err != nil {
+	if _, err := managedDirectory(root); err != nil {
 		return result, err
 	}
 	lock, err := lockInstall(root)

@@ -25,7 +25,7 @@ type channelState struct {
 }
 
 func lockChannel(root string) (*os.File, error) {
-	if _, err := privateDirectory(root); err != nil {
+	if _, err := managedDirectory(root); err != nil {
 		return nil, err
 	}
 	file, err := os.OpenFile(filepath.Join(root, ".channel.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)

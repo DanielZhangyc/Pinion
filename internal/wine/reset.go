@@ -155,7 +155,7 @@ func (options ProvisionOptions) reset(ctx context.Context, prior *RuntimeDamageE
 	if err != nil {
 		return err
 	}
-	if _, err := privateDirectory(root); err != nil {
+	if _, err := managedDirectory(root); err != nil {
 		return err
 	}
 	lock, err := lockInstall(root)

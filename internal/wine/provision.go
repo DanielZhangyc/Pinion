@@ -174,7 +174,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return Runtime{}, err
 	}
-	if _, err := privateDirectory(root); err != nil {
+	if _, err := managedDirectory(root); err != nil {
 		return Runtime{}, err
 	}
 	root, err = filepath.EvalSymlinks(root)
@@ -190,7 +190,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if err := ctx.Err(); err != nil {
 		return Runtime{}, err
 	}
-	if _, err := privateDirectory(root); err != nil {
+	if _, err := managedDirectory(root); err != nil {
 		return Runtime{}, err
 	}
 	resources, descriptor, descErr := options.resolveDescriptor()
@@ -438,7 +438,7 @@ func cleanupReady(root string, rt Runtime, d PackageDescriptor) (resultErr error
 		}
 		return err
 	}
-	if _, err := privateDirectory(root); err != nil {
+	if _, err := managedDirectory(root); err != nil {
 		return err
 	}
 	current, err := filepath.EvalSymlinks(filepath.Join(root, "current"))
