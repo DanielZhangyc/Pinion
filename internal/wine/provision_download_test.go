@@ -206,7 +206,7 @@ func TestOversizeAndFailedResume(t *testing.T) {
 	if err := os.Chmod(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	err = downloadPackage(t.Context(), d, root, f, func(string, int64, int64) {}, nil)
+	err = downloadPackage(t.Context(), d, root, f, func(string, int64, int64) {}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "已保留已下载进度，可稍后继续准备。") {
 		t.Errorf("404: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestDownloadBudget(t *testing.T) {
 	if err := os.Chmod(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	err = downloadPackage(t.Context(), PackageDescriptor{URL: server.URL, Size: 5}, root, file, func(string, int64, int64) {}, nil)
+	err = downloadPackage(t.Context(), PackageDescriptor{URL: server.URL, Size: 5}, root, file, func(string, int64, int64) {}, nil, nil)
 	if err == nil || count.Load() != 4 || !strings.Contains(err.Error(), "已保留已下载进度") {
 		t.Errorf("requests=%d error=%v", count.Load(), err)
 	}

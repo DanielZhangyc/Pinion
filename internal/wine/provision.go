@@ -1,8 +1,6 @@
 package wine
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -54,6 +52,7 @@ type ProvisionOptions struct {
 }
 
 type ProvisionProgress struct {
+	Message   string
 	Stage     string
 	Completed int64
 	Total     int64
@@ -249,7 +248,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if err := ctx.Err(); err != nil {
 			return Runtime{}, err
 		}
-		activated, err := options.activate(ctx, root, descriptor, remote, "")
+		activated, err := options.activate(ctx, root, descriptor, remote, "", nil)
 		if !activated {
 			return Runtime{}, err
 		}
@@ -258,75 +257,51 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Runtime{}, err
 	}
-	stage, err := os.MkdirTemp(root, ".install-*")
-	if err != nil {
-		return Runtime{}, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(stage)) }()
-	var file *os.File
-	var downloads *os.Root
-	if info == nil {
-		if descriptor.URL == "" {
-			return Runtime{}, errors.New("应用未包含 FineWine 安装包，且未配置固定版本下载地址")
-		}
-		if !runtimeObjectURL(descriptor.URL, descriptor.ID, descriptor.Archive) {
-			return Runtime{}, errInvalidChannel
-		}
-		downloads, file, err = openPart(root, descriptor, true)
-		if err != nil {
-			return Runtime{}, err
-		}
-		defer func() { resultErr = errors.Join(resultErr, downloads.Close()) }()
-	} else if !info.Mode().IsRegular() {
+	if info != nil && !info.Mode().IsRegular() {
 		return Runtime{}, errors.New("FineWine 安装包必须是普通文件")
-	} else {
-		file, err = os.Open(archive)
+	}
+	if info == nil && !remote {
+		return Runtime{}, errors.New("应用未包含 FineWine 安装包，且未配置固定版本下载地址")
+	}
+	if remote && !runtimeObjectURL(descriptor.URL, descriptor.ID, descriptor.Archive) {
+		return Runtime{}, errInvalidChannel
+	}
+	marker := filepath.Join(root, ".full-"+descriptor.SHA256)
+	var delta *ChannelDelta
+	if options.RemoteTarget != nil {
+		delta, err = selectDelta(ctx, root, active, options.RemoteTarget, marker)
 		if err != nil {
 			return Runtime{}, err
 		}
 	}
-	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
-	if downloads != nil {
-		if err := downloadPackage(ctx, descriptor, root, file, report, options.RemoteTarget); err != nil {
-			return Runtime{}, err
+	if delta != nil {
+		rt, err := options.installPackage(ctx, root, archive, descriptor, true, active.Root, delta, report)
+		if rt.ID() != "" || !canRetryFull(err) {
+			return rt, err
+		}
+		if ctx.Err() != nil {
+			return Runtime{}, ctx.Err()
+		}
+		if _, checkErr := inspectCurrent(ctx, root, ""); checkErr != nil {
+			return Runtime{}, checkErr
+		}
+		if checkErr := options.RemoteTarget.checkAuthorized(ctx, root, descriptor); checkErr != nil {
+			return Runtime{}, checkErr
+		}
+		if markErr := rememberFull(marker); markErr != nil {
+			return Runtime{}, markErr
+		}
+		if progress != nil {
+			progress(ProvisionProgress{Stage: "fallback", Message: fmt.Sprintf("增量更新无法应用（%s），将切换为完整运行环境包（%s）。", err, descriptor.ID), Total: descriptor.Size})
 		}
 	}
-	if err := verifyPackage(ctx, file, descriptor, report); err != nil {
-		if downloads != nil && errors.Is(err, errPackageMismatch) {
-			if removeErr := removePart(downloads, file); removeErr != nil {
-				return Runtime{}, errors.Join(err, removeErr)
-			}
-			return Runtime{}, errors.New("FineWine 安装包校验失败，已清理损坏的下载缓存，请点击“重新准备”重新下载。")
+	rt, err := options.installPackage(ctx, root, archive, descriptor, remote, "", nil, report)
+	if rt.ID() != "" && remote {
+		if removeErr := os.Remove(marker); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, removeErr)
 		}
-		return Runtime{}, err
 	}
-	if err := checkSpace(root, 0, descriptor.UnpackedSize); err != nil {
-		return Runtime{}, err
-	}
-	payload := filepath.Join(stage, "payload")
-	if err := os.Mkdir(payload, 0700); err != nil {
-		return Runtime{}, err
-	}
-	if err := extractPackage(ctx, file, payload, descriptor.UnpackedSize, report); err != nil {
-		return Runtime{}, err
-	}
-	runtime, err := validateInstalledPackage(ctx, payload, descriptor)
-	if err != nil {
-		return Runtime{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return Runtime{}, err
-	}
-	activated, err := options.activate(ctx, root, descriptor, remote, payload)
-	if !activated {
-		return Runtime{}, err
-	}
-	runtime.Root = version
-	report("ready", 1, 1)
-	if downloads != nil {
-		err = errors.Join(err, removePart(downloads, file))
-	}
-	return runtime, err
+	return rt, err
 }
 
 func cleanupStages(root, active string) error {
@@ -446,11 +421,11 @@ func cleanupReady(root string, rt Runtime, d PackageDescriptor) (resultErr error
 	return removePart(downloads, file)
 }
 
-func (o ProvisionOptions) activate(ctx context.Context, root string, d PackageDescriptor, remote bool, payload string) (activated bool, resultErr error) {
+func (o ProvisionOptions) activate(ctx context.Context, root string, d PackageDescriptor, remote bool, payload string, delta *ChannelDelta) (activated bool, resultErr error) {
 	id := d.ID
 	var receipt channelState
 	if remote {
-		lock, state, err := o.RemoteTarget.lockAuthorized(ctx, root, d, nil)
+		lock, state, err := o.RemoteTarget.lockAuthorized(ctx, root, d, delta)
 		if err != nil {
 			return false, err
 		}
@@ -612,92 +587,6 @@ func safePackagePath(name string) bool {
 
 func safePackageLink(name, target string) bool {
 	return target != "" && !path.IsAbs(target) && !strings.Contains(target, "\\") && filepath.IsLocal(path.Join(path.Dir(name), target))
-}
-
-func extractPackage(ctx context.Context, file *os.File, destination string, size int64, report func(string, int64, int64)) (resultErr error) {
-	report("extracting", 0, size)
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	compressed, err := gzip.NewReader(file)
-	if err != nil {
-		return err
-	}
-	defer func() { resultErr = errors.Join(resultErr, compressed.Close()) }()
-	root, err := os.OpenRoot(destination)
-	if err != nil {
-		return err
-	}
-	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
-	archive := tar.NewReader(&packageReader{ctx: ctx, reader: compressed})
-	seen := make(map[string]bool)
-	links := make(map[string]string)
-	var done int64
-	for {
-		header, err := archive.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		name := strings.TrimSuffix(header.Name, "/")
-		if !safePackagePath(name) || seen[name] {
-			return fmt.Errorf("FineWine 归档路径无效或重复：%q", header.Name)
-		}
-		seen[name] = true
-		if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
-			return err
-		}
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err := root.MkdirAll(name, 0755); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if header.Size < 0 || header.Size > size-done {
-				return errors.New("FineWine 归档展开大小超出发行描述符")
-			}
-			output, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(header.Mode)&0777)
-			if err != nil {
-				return err
-			}
-			n, copyErr := io.Copy(output, archive)
-			if err := errors.Join(copyErr, output.Close()); err != nil {
-				return err
-			}
-			done += n
-			report("extracting", done, size)
-		case tar.TypeSymlink:
-			if !safePackageLink(name, header.Linkname) {
-				return fmt.Errorf("FineWine 归档软链接越界：%s -> %s", name, header.Linkname)
-			}
-			links[name] = header.Linkname
-		default:
-			return fmt.Errorf("FineWine 归档包含不支持的条目：%s（类型 %d）", name, header.Typeflag)
-		}
-	}
-	// Reach gzip EOF to verify its checksum, and reject extra tar payloads.
-	if n, err := io.Copy(io.Discard, io.LimitReader(&packageReader{ctx: ctx, reader: compressed}, 1)); err != nil {
-		return err
-	} else if n != 0 {
-		return errors.New("FineWine 归档包含额外的展开数据")
-	}
-	if done != size {
-		return fmt.Errorf("FineWine 归档展开大小不符：%d，需要 %d", done, size)
-	}
-	// Links are created last: archive writes never traverse archive-created links.
-	for name, target := range links {
-		if err := root.Symlink(target, name); err != nil {
-			return err
-		}
-	}
-	for name := range links {
-		if _, err := root.Stat(name); err != nil {
-			return fmt.Errorf("FineWine 归档链接无效：%s：%w", name, err)
-		}
-	}
-	return nil
 }
 
 func validatePackageRuntime(ctx context.Context, root string) (Runtime, error) {

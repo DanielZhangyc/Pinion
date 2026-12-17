@@ -123,7 +123,8 @@ func openPart(root string, d PackageDescriptor, create bool) (*os.Root, *os.File
 	return downloads, f, nil
 }
 
-func downloadPackage(ctx context.Context, d PackageDescriptor, root string, file *os.File, report func(string, int64, int64), target *ChannelTarget) error {
+func downloadPackage(ctx context.Context, full PackageDescriptor, root string, file *os.File, report func(string, int64, int64), target *ChannelTarget, delta *ChannelDelta) error {
+	d := transferDescriptor(full, delta)
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -139,7 +140,11 @@ func downloadPackage(ctx context.Context, d PackageDescriptor, root string, file
 			return err
 		}
 		report("downloading", offset, d.Size)
-		if err := target.checkAuthorized(ctx, root, d); err != nil {
+		lock, _, err := target.lockAuthorized(ctx, root, full, delta)
+		if err != nil {
+			return err
+		}
+		if err := lock.Close(); err != nil {
 			return err
 		}
 		retry, err := downloadAttempt(ctx, d, root, file, offset, report, time.Minute)
@@ -200,6 +205,8 @@ func downloadAttempt(parent context.Context, d PackageDescriptor, root string, f
 	defer func() { resultErr = errors.Join(resultErr, resp.Body.Close()) }()
 	invalid := fmt.Errorf("FineWine 下载响应无效：HTTP %d，长度 %d，需要 %d", resp.StatusCode, resp.ContentLength, d.Size-offset)
 	switch resp.StatusCode {
+	case http.StatusNotFound:
+		return false, errors.Join(errObjectNotFound, invalid)
 	case http.StatusPartialContent:
 		if offset == 0 || resp.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", offset, d.Size-1, d.Size) || resp.ContentLength != d.Size-offset {
 			return false, invalid

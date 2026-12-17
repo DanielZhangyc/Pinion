@@ -1,0 +1,169 @@
+package wine
+
+import (
+	"archive/tar"
+	"compress/flate"
+	"compress/gzip"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+var errObjectNotFound = errors.New("HTTP 404")
+
+func selectDelta(ctx context.Context, root string, active Runtime, target *ChannelTarget, marker string) (*ChannelDelta, error) {
+	if active.ID() == "" {
+		return nil, nil
+	}
+	var delta *ChannelDelta
+	for _, candidate := range target.release.Deltas {
+		if candidate.FromID == active.ID() {
+			delta = &candidate
+			break
+		}
+	}
+	if delta == nil {
+		return nil, nil
+	}
+	if info, err := os.Lstat(marker); err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, os.ErrPermission
+		}
+		return nil, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	source, err := inspectCurrent(ctx, root, "")
+	if errors.Is(err, ErrRuntimeIncompatible) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if source.ID() != delta.FromID || source.Root != active.Root || source.Root != filepath.Join(root, source.ID()) {
+		return nil, errUnsafeSource
+	}
+	link, err := os.Readlink(filepath.Join(root, "current"))
+	if err != nil {
+		return nil, err
+	}
+	if link != source.ID() && link != source.Root {
+		return nil, errUnsafeSource
+	}
+	dir, err := openTree(source.Root)
+	if err != nil {
+		return nil, err
+	}
+	_, digest, err := treeManifest(dir)
+	if err := errors.Join(err, dir.Close()); err != nil {
+		return nil, err
+	}
+	if digest != delta.FromManifestSHA256 {
+		return nil, nil
+	}
+	d := target.release.Descriptor()
+	downloads, part, err := openPart(root, d, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return delta, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	info, err := part.Stat()
+	if err := errors.Join(err, part.Close(), downloads.Close()); err != nil {
+		return nil, err
+	}
+	if info.Size() <= d.Size && d.Size-info.Size() < delta.Size {
+		return nil, nil
+	}
+	return delta, nil
+}
+
+func rememberFull(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
+
+func canRetryFull(err error) bool {
+	var errno syscall.Errno
+	if errors.As(err, &errno) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errUnsafeSource) {
+		return false
+	}
+	var corrupt flate.CorruptInputError
+	return errors.Is(err, ErrDeltaWithdrawn) || errors.Is(err, errObjectNotFound) || errors.Is(err, errPackageMismatch) || errors.Is(err, errReuseMismatch) || errors.Is(err, errArchiveContent) || errors.Is(err, errFileDigestMismatch) || errors.Is(err, tar.ErrHeader) || errors.Is(err, gzip.ErrChecksum) || errors.Is(err, gzip.ErrHeader) || errors.As(err, &corrupt)
+}
+
+func (options ProvisionOptions) installPackage(ctx context.Context, root, archive string, d PackageDescriptor, remote bool, source string, delta *ChannelDelta, report func(string, int64, int64)) (result Runtime, resultErr error) {
+	if err := ctx.Err(); err != nil {
+		return Runtime{}, err
+	}
+	if delta != nil {
+		lock, _, err := options.RemoteTarget.lockAuthorized(ctx, root, d, delta)
+		if err != nil {
+			return Runtime{}, err
+		}
+		if err := lock.Close(); err != nil {
+			return Runtime{}, err
+		}
+	}
+	stage, err := os.MkdirTemp(root, ".install-*")
+	if err != nil {
+		return Runtime{}, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(stage)) }()
+	var file *os.File
+	var downloads *os.Root
+	if remote {
+		downloads, file, err = openPart(root, transferDescriptor(d, delta), true)
+		if err != nil {
+			return Runtime{}, err
+		}
+		defer func() { resultErr = errors.Join(resultErr, downloads.Close()) }()
+	} else {
+		file, err = os.Open(archive)
+		if err != nil {
+			return Runtime{}, err
+		}
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	if remote {
+		if err := downloadPackage(ctx, d, root, file, report, options.RemoteTarget, delta); err != nil {
+			return Runtime{}, err
+		}
+	}
+	payload := filepath.Join(stage, "payload")
+	if err := os.Mkdir(payload, 0700); err != nil {
+		return Runtime{}, err
+	}
+	rt, err := rebuildPackage(ctx, file, payload, d, source, delta, report)
+	if err != nil {
+		if remote && errors.Is(err, errPackageMismatch) {
+			if removeErr := removePart(downloads, file); removeErr != nil {
+				return Runtime{}, errors.Join(err, removeErr)
+			}
+			if delta == nil {
+				return Runtime{}, errors.New("FineWine 安装包校验失败，已清理损坏的下载缓存，请点击“重新准备”重新下载。")
+			}
+		}
+		if delta != nil && (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
+			err = errors.Join(errArchiveContent, err)
+		}
+		return Runtime{}, err
+	}
+	activated, err := options.activate(ctx, root, d, remote, payload, delta)
+	if !activated {
+		return Runtime{}, err
+	}
+	rt.Root = filepath.Join(root, d.ID)
+	report("ready", 1, 1)
+	if remote {
+		err = errors.Join(err, removePart(downloads, file))
+	}
+	return rt, err
+}
