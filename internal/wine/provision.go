@@ -49,6 +49,8 @@ type ProvisionOptions struct {
 	// ResourcesDir defaults to <app>/Contents/Resources/runtime.
 	ResourcesDir  string
 	LockIdleGames func(context.Context) (func() error, error)
+	// RemoteTarget selects a signed remote package and bypasses bundled archives.
+	RemoteTarget *ChannelTarget
 }
 
 type ProvisionProgress struct {
@@ -94,6 +96,9 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		}
 	}
 	resolveDescriptor := func() (string, PackageDescriptor, error) {
+		if options.RemoteTarget != nil {
+			return "", options.RemoteTarget.release.Descriptor(), nil
+		}
 		resources := options.ResourcesDir
 		if resources == "" {
 			var err error
@@ -105,7 +110,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if !filepath.IsAbs(resources) {
 			return "", PackageDescriptor{}, errors.New("FineWine 资源路径必须是绝对路径")
 		}
-		descriptor, err := readPackageDescriptor(filepath.Join(resources, PackageDescriptorName))
+		descriptor, err := ReadPackageDescriptor(filepath.Join(resources, PackageDescriptorName))
 		if err != nil {
 			return resources, PackageDescriptor{}, err
 		}
@@ -168,6 +173,15 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if _, err := privateDirectory(root); err != nil {
 		return Runtime{}, err
 	}
+	if options.RemoteTarget != nil {
+		channelLock, err := options.RemoteTarget.lockAuthorized(root, nil)
+		if err != nil {
+			return Runtime{}, err
+		}
+		if err := channelLock.Close(); err != nil {
+			return Runtime{}, err
+		}
+	}
 	needed, err := migrationNeeded(root)
 	if err != nil {
 		return Runtime{}, err
@@ -213,7 +227,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if err := ctx.Err(); err != nil {
 			return Runtime{}, err
 		}
-		activated, err := activatePackage(root, descriptor.ID)
+		activated, err := options.activate(ctx, root, descriptor.ID, "")
 		if !activated {
 			return Runtime{}, err
 		}
@@ -230,9 +244,16 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	archive := filepath.Join(resources, descriptor.Archive)
 	var file *os.File
 	var downloads *os.Root
-	if info, err := os.Lstat(archive); errors.Is(err, os.ErrNotExist) {
+	var info os.FileInfo
+	if options.RemoteTarget == nil {
+		info, err = os.Lstat(archive)
+	}
+	if options.RemoteTarget != nil || errors.Is(err, os.ErrNotExist) {
 		if descriptor.URL == "" {
 			return Runtime{}, errors.New("应用未包含 FineWine 安装包，且未配置固定版本下载地址")
+		}
+		if !runtimeObjectURL(descriptor.URL, descriptor.ID, descriptor.Archive) {
+			return Runtime{}, errInvalidChannel
 		}
 		downloads, file, err = openPart(root, descriptor, true)
 		if err != nil {
@@ -281,12 +302,9 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if err := ctx.Err(); err != nil {
 		return Runtime{}, err
 	}
-	if err := os.Rename(payload, version); err != nil {
-		return Runtime{}, err
-	}
-	activated, err := activatePackage(root, descriptor.ID)
+	activated, err := options.activate(ctx, root, descriptor.ID, payload)
 	if !activated {
-		return Runtime{}, errors.Join(err, os.RemoveAll(version))
+		return Runtime{}, err
 	}
 	runtime.Root = version
 	report("ready", 1, 1)
@@ -413,6 +431,31 @@ func cleanupReady(root string, rt Runtime, d PackageDescriptor) (resultErr error
 	return removePart(downloads, file)
 }
 
+func (o ProvisionOptions) activate(ctx context.Context, root, id, payload string) (activated bool, resultErr error) {
+	if o.RemoteTarget != nil {
+		lock, err := o.RemoteTarget.lockAuthorized(root, nil)
+		if err != nil {
+			return false, err
+		}
+		defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if payload != "" {
+		version := filepath.Join(root, id)
+		if err := os.Rename(payload, version); err != nil {
+			return false, err
+		}
+		defer func() {
+			if !activated {
+				resultErr = errors.Join(resultErr, os.RemoveAll(version))
+			}
+		}()
+	}
+	return activatePackage(root, id)
+}
+
 func activatePackage(root, id string) (activated bool, resultErr error) {
 	stage, err := os.MkdirTemp(root, ".activate-*")
 	if err != nil {
@@ -427,7 +470,7 @@ func activatePackage(root, id string) (activated bool, resultErr error) {
 	return err == nil, err
 }
 
-func readPackageDescriptor(filename string) (PackageDescriptor, error) {
+func ReadPackageDescriptor(filename string) (PackageDescriptor, error) {
 	file, err := os.Open(filename)
 	if errors.Is(err, os.ErrNotExist) {
 		return PackageDescriptor{}, fmt.Errorf("%w：%s", ErrPackageUnavailable, filename)

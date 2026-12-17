@@ -116,7 +116,7 @@ func PackageRuntime(ctx context.Context, source, output, downloadURL string) (de
 	}
 	manifestData = append(manifestData, '\n')
 	if _, err := os.Lstat(filepath.Join(output, PackageDescriptorName)); err == nil {
-		existing, err := readPackageDescriptor(filepath.Join(output, PackageDescriptorName))
+		existing, err := ReadPackageDescriptor(filepath.Join(output, PackageDescriptorName))
 		if err != nil {
 			return descriptor, err
 		}

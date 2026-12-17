@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +39,66 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 		t.Fatalf("packaged ID = %q, want finewine-26.3-3.2.0-r1", desc.ID)
 	}
 
+	t.Run("withdraw before activation", func(t *testing.T) {
+		key := testChannel(t)
+		root := filepath.Join(t.TempDir(), "Runtime")
+		r := testRelease(desc.ID)
+		r.Deltas = nil
+		r.Size, r.SHA256, r.ManifestSHA256, r.UnpackedSize = desc.Size, desc.SHA256, desc.ManifestSHA256, desc.UnpackedSize
+		p, err := acceptChannel(ctx, root, testEnvelope(t, key, 1, r))
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := ProvisionOptions{InstallRoot: root, ResourcesDir: t.TempDir(), RemoteTarget: p.selectTarget("v0.4.0", PackageDescriptor{})}
+		if err := os.WriteFile(filepath.Join(opts.ResourcesDir, desc.Archive), []byte("must not read bundled package"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(resources, desc.Archive))
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := filepath.Join(root, ".downloads")
+		if err := os.Mkdir(parts, 0700); err != nil {
+			t.Fatal(err)
+		}
+		part := filepath.Join(parts, desc.SHA256+".tar.gz.part")
+		if err := os.WriteFile(part, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		withdrawn := false
+		_, err = Provision(ctx, opts, func(progress ProvisionProgress) {
+			if !withdrawn && progress.Stage == "extracting" && progress.Completed == progress.Total {
+				if _, err := acceptChannel(ctx, root, testEnvelope(t, key, 2)); err != nil {
+					t.Fatal(err)
+				}
+				withdrawn = true
+			}
+		})
+		if !withdrawn || !errors.Is(err, ErrReleaseWithdrawn) {
+			t.Fatalf("withdrawal: %v", err)
+		}
+		for _, name := range []string{"current", desc.ID} {
+			if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(name, err)
+			}
+		}
+		if _, err := Provision(ctx, opts, nil); !errors.Is(err, ErrReleaseWithdrawn) {
+			t.Fatal(err)
+		}
+		if _, err := acceptChannel(ctx, root, testEnvelope(t, key, 3, r)); err != nil {
+			t.Fatal(err)
+		}
+		if rt, err := Provision(ctx, opts, nil); err != nil || rt.ID() != r.ID {
+			t.Fatal(rt, err)
+		}
+		if err := os.WriteFile(filepath.Join(root, channelStateName), []byte("broken"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		opts.RemoteTarget = nil
+		if rt, err := Provision(ctx, opts, nil); err != nil || rt.ID() != r.ID {
+			t.Fatal(rt, err)
+		}
+	})
 	// Simulate an existing 0.1.x user with finewine-26.3-1.2.5-r3 (no IPC) as current.
 	installRoot := filepath.Join(t.TempDir(), "Runtime")
 	oldDir := writeFakeRuntime(t, installRoot, "finewine-26.3-1.2.5-r3", false)
@@ -218,9 +277,8 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 			t.Fatal(err)
 		}
 		pinned := desc
-		server := httptest.NewTLSServer(nil)
-		defer server.Close()
-		pinned.URL = server.URL
+		testChannel(t)
+		pinned.URL = "https://" + TrustedRuntimeHost + "/pinion/runtimes/" + pinned.ID + "/" + pinned.Archive
 		data, err := json.Marshal(pinned)
 		if err != nil {
 			t.Fatal(err)
