@@ -156,7 +156,8 @@ func (a *App) runtimeUpdateDetails(c *ui.Context) {
 	}
 	if action != "" {
 		a.runtimeButton(c, "runtime-update-"+action, action, true, u.Stage == "pausing" || a.runtimeRepair.Stage == "repairing", s.onUpdate)
-	} else if s.onCheck != nil {
+	}
+	if s.onCheck != nil {
 		a.runtimeButton(c, "runtime-check", "检查运行环境更新", false, u.Stage == "checking", s.onCheck)
 	}
 }
