@@ -1,6 +1,7 @@
 /build/
 /.local/
-/resources/runtime/
+/resources/runtime/*
+!/resources/runtime/runtime-package.json
 /.mygo/
 /.direnv/
 .DS_Store

@@ -1,13 +1,10 @@
-.PHONY: dev build release runtime-bundle test vet check fmt assets icon
+.PHONY: dev build release build-bundled release-bundled notarize verify-runtime test vet check fmt assets icon
 .DEFAULT_GOAL := dev
 
 MINGW_CC ?= x86_64-w64-mingw32-gcc
 BOOTSTRAP := internal/launch/assets/endfield-bootstrap.exe
 HPATCH := internal/download/assets/pinion-hpatch
 HPATCH_SOURCE := third_party/hdiffpatch/HPatch
-RUNTIME_SOURCE ?= $(HOME)/Library/Application Support/Gryph Launcher/Runtime/current
-RUNTIME_OUTPUT ?= resources/runtime
-RUNTIME_URL ?=
 
 assets: $(BOOTSTRAP) $(HPATCH)
 
@@ -22,20 +19,24 @@ $(BOOTSTRAP): tools/endfield-bootstrap/main.c Makefile
 	direnv exec . $(MINGW_CC) -std=c11 -O2 -Wall -Wextra -Werror -municode -fno-ident -frandom-seed=gryph-endfield-bootstrap-v3 -Wl,--no-insert-timestamp $< -o $@.tmp -lshlwapi
 	mv $@.tmp $@
 
-dev: assets
+verify-runtime:
+	direnv exec . bash tools/package-macos.sh verify
+
+dev: verify-runtime assets
 	direnv exec . go tool mygo dev
+	direnv exec . bash tools/package-macos.sh dev-check
 
 icon:
 	sips -s format png assets/icon.svg --out resources/icon.png
 
-runtime-bundle:
-	direnv exec . go run ./internal/wine/packagecmd -source "$(RUNTIME_SOURCE)" -output "$(RUNTIME_OUTPUT)" $(if $(RUNTIME_URL),-url "$(RUNTIME_URL)")
+build release: verify-runtime assets icon
+	direnv exec . bash tools/package-macos.sh $@
 
-build: assets icon runtime-bundle
-	direnv exec . go tool mygo build -platform darwin/arm64 -skip-dmg
+build-bundled release-bundled: assets icon
+	direnv exec . bash tools/package-macos.sh $@
 
-release: assets icon runtime-bundle
-	direnv exec . go tool mygo build -platform darwin/arm64
+notarize: verify-runtime
+	direnv exec . bash tools/package-macos.sh notarize
 
 test: assets
 	direnv exec . go test ./...

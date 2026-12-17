@@ -163,6 +163,10 @@ func TestBundledRuntimeIntegration(t *testing.T) {
 	if resources == "" || os.Getenv("GRYPH_WINE_INTEGRATION") != "1" {
 		t.Skip("set GRYPH_WINE_BUNDLED_RESOURCES and GRYPH_WINE_INTEGRATION=1 to validate installed package with real Wine")
 	}
+	info, err := os.Lstat(filepath.Join(resources, PackageArchiveName))
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		t.Fatalf("expected a bundled FineWine archive in %s: %v", resources, err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	runtime, err := Provision(ctx, ProvisionOptions{InstallRoot: filepath.Join(t.TempDir(), "Runtime"), ResourcesDir: resources}, nil)

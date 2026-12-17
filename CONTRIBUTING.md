@@ -23,22 +23,35 @@ make check
 
 ## 构建应用
 
-准备带有 `runtime.json` 的完整 FineWine 运行库。普通 Wine 或仅供 CrossOver 替换的模块补丁包不能直接使用。
+默认构建只需要仓库跟踪的 `resources/runtime/runtime-package.json`，无需本机 Wine。若曾构建旧版，请先把 `resources/runtime/` 中的旧归档移到 `resources/` 外。运行 `make verify-runtime` 可离线检查描述符和资源目录。开发模式跳过远程通道检查，缺少运行环境时仍可能下载描述符指定的基线包。
 
 无需维护者签名证书的本地构建：
 
 ```sh
-make assets icon runtime-bundle RUNTIME_SOURCE="/完整运行环境的绝对路径"
+make verify-runtime assets icon
 direnv exec . go tool mygo build -platform darwin/arm64 -skip-dmg -sign - -o build/local
 ```
 
 产物为 `build/local/darwin-arm64/Pinion.app`。持有 `mygo.json` 中签名证书时，可运行 `make build`，产物为 `build/darwin-arm64/Pinion.app`。
 
-`make release` 另生成同目录下的签名 DMG，仅构建本地文件。版本号统一读取 `mygo.json`；更新检查使用 `DanielZhangyc/Pinion` 的最新稳定版 Release，发布标签使用 `v0.1.0` 这样的语义版本号。Apple 公证需另行配置。
+`make release` 另生成同目录下小于 30 MB 的签名 DMG 和 `SHA256SUMS`。版本号从 `mygo.json` 读取，更新检查使用 `DanielZhangyc/Pinion` 的最新稳定版 Release，标签使用 `v0.4.0` 这样的语义版本号。构建不会提交公证或上传 GitHub。
 
-`RUNTIME_SOURCE` 默认使用本机 `~/Library/Application Support/Gryph Launcher/Runtime/current`。打包只读取源运行库，在 `resources/runtime/` 生成固定版本描述符和完整归档；该目录不提交到 Git。首次打开应用时，Pinion 校验并安装归档，已有有效环境会复用。
+### 内置运行环境的离线包
 
-首次下载模式可通过 `RUNTIME_URL` 固定 HTTPS 运行包地址。上传并核对归档后，在 `resources/runtime/` 中只保留描述符，再直接执行 MyGo 构建命令；`make build` 会重新内置归档。当前无公共运行包地址，正式分发仍需完成组件签名与 Apple 公证。
+显式指定带有 `runtime.json` 的完整 FineWine 目录。打包只读取源目录，在独立暂存目录生成描述符和归档。普通 Wine 或仅供 CrossOver 替换的模块补丁包不能直接使用。
+
+```sh
+make build-bundled RUNTIME_SOURCE="/完整运行环境的绝对路径"
+make release-bundled RUNTIME_SOURCE="/完整运行环境的绝对路径"
+```
+
+产物位于 `build/bundled/darwin-arm64/`。离线包集成测试会运行 Wine，仅在隔离环境中显式设置 `GRYPH_WINE_INTEGRATION=1` 和 `GRYPH_WINE_BUNDLED_RESOURCES`，后者须为该应用内 `Contents/Resources/runtime` 的绝对路径。
+
+### 正式发布与公证
+
+维护者先运行 `make release`，再用已配置的钥匙串配置名运行 `make notarize NOTARY_PROFILE=pinion`。此目标将现有轻量 DMG 提交 Apple，等待 Accepted 后装订票据，校验装订、Gatekeeper 和应用签名，再更新校验和。发布时使用装订后的文件，在产物目录执行 `shasum -a 256 -c SHA256SUMS` 复核。不要提交或打印凭证。
+
+FineWine 使用独立签名通道。用 `direnv exec . go build -o build/runtime-publish ./tools/runtime-publish` 编译发布工具。先以 `-offline -archive <完整归档> -min-app-version 0.4.0` 验证，按需追加最多三次 `-delta-from <历史归档>`。获授权后仅向发布子进程注入 R2 凭证，将 `-offline` 换成 `-publish-channel` 发布，或换成 `-verify-only` 复验。仅在需要提高随应用分发的基线时追加 `-write-descriptor resources/runtime/runtime-package.json`。已有通道不得重新初始化或重新生成签名密钥。
 
 ## 目录结构
 
