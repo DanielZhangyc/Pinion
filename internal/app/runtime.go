@@ -46,23 +46,25 @@ func (a *App) runtimeDetails(c *ui.Context, expanded bool) {
 		mounted := ui.Local(block, "mounted", func() bool { return false })
 		wasMounted := *mounted
 		block.Children(func() {
-			label := ui.Text(c, status).FontSize(fontBody).FontWeight(weightRegular).TextColor(color)
-			if s.Error != "" {
-				tooltip(c, label, s.Error)
-			}
+			ui.Row(c).FillWidth().Gap(space3).AlignItems(ui.Center).Children(func() {
+				label := ui.Text(c, status).FontSize(fontBody).FontWeight(weightRegular).TextColor(color)
+				if s.Error != "" {
+					tooltip(c, label, s.Error)
+				}
+				if s.Stage == "failed" || s.Stage == "paused" || s.Stage == "rosetta" {
+					ui.Spacer(c)
+					button := ui.ButtonBase(c.Key("runtime-settings-link")).Height(space8).Padding(0, space3).
+						Label("设置运行环境").Transition(actionButtonEnterExitTransition(c)).
+						OnClick(func() { a.navigate(settings) })
+					a.buttonFeedbackStyle(button, t, buttonStyle{radius: radiusSmall})
+					button.Children(func() { ui.Text(c, "设置运行环境").FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
+				}
+			})
 			hasProgress := (s.busy() || s.Stage == "paused") && s.TotalBytes > 0
 			cardRevealRow(c, block, wasMounted, "runtime-card-progress", hasProgress, space2, 0, false, func() {
 				ui.Column(c).FillWidth().Gap(space2).Children(func() {
 					runtimeProgress(c, status, s.DoneBytes, s.TotalBytes)
 				})
-			})
-			showLink := s.Stage == "failed" || s.Stage == "paused" || s.Stage == "rosetta"
-			cardRevealRow(c, block, wasMounted, "runtime-card-link", showLink, space3, 0, false, func() {
-				button := ui.ButtonBase(c.Key("runtime-settings-link")).Height(space8).Padding(0, space3).
-					Label("设置运行环境").Transition(actionButtonEnterExitTransition(c)).
-					OnClick(func() { a.navigate(settings) })
-				a.buttonFeedbackStyle(button, t, buttonStyle{radius: radiusSmall})
-				button.Children(func() { ui.Text(c, "设置运行环境").FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
 			})
 		})
 		*mounted = true
@@ -114,7 +116,9 @@ func (a *App) runtimeFeedback(c *ui.Context, message, problem string, damaged bo
 		if blocked && problem != reason {
 			ui.Text(c, reason).FillWidth().FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
 		}
-		a.runtimeButton(c, "runtime-reset", "重新安装运行环境", true, blocked, a.runtime.onReset)
+		ui.Row(c).Children(func() {
+			a.runtimeButton(c, "runtime-reset", "重新安装运行环境", true, blocked, a.runtime.onReset)
+		})
 	}
 }
 
@@ -154,21 +158,23 @@ func (a *App) runtimeUpdateDetails(c *ui.Context) {
 	if u.Damaged || u.Stage == "resetting" {
 		return
 	}
-	if action != "" {
-		a.runtimeButton(c, "runtime-update-"+action, action, true, u.Stage == "pausing" || a.runtimeRepair.Stage == "repairing", s.onUpdate)
-	}
-	if s.onCheck != nil {
-		a.runtimeButton(c, "runtime-check", "检查运行环境更新", false, u.Stage == "checking", s.onCheck)
+	if action != "" || s.onCheck != nil {
+		ui.Row(c).Gap(space2).AlignItems(ui.Center).Children(func() {
+			if action != "" {
+				a.runtimeButton(c, "runtime-update-"+action, action, true, u.Stage == "pausing" || a.runtimeRepair.Stage == "repairing", s.onUpdate)
+			}
+			if s.onCheck != nil {
+				a.runtimeButton(c, "runtime-check", "检查运行环境更新", false, u.Stage == "checking", s.onCheck)
+			}
+		})
 	}
 }
 
 func (a *App) runtimeButton(c *ui.Context, key, label string, primary, disabled bool, action func()) {
-	ui.Row(c).Children(func() {
-		button := ui.ButtonBase(c.Key(key)).Height(settingsButtonHeight).Padding(0, space4).
-			Label(label).Disabled(disabled || action == nil).OnClick(action)
-		a.buttonFeedbackStyle(button, c.Theme(), buttonStyle{primary: primary, radius: radiusSmall})
-		button.Children(func() { ui.Text(c, label).FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
-	})
+	button := ui.ButtonBase(c.Key(key)).Height(settingsButtonHeight).Padding(0, space4).
+		Label(label).Disabled(disabled || action == nil).OnClick(action)
+	a.buttonFeedbackStyle(button, c.Theme(), buttonStyle{primary: primary, radius: radiusSmall})
+	button.Children(func() { ui.Text(c, label).FontSize(fontBody).FontWeight(weightMedium).SingleLine() })
 }
 
 func (a *App) runtimeActions(c *ui.Context) {
