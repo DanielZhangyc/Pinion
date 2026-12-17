@@ -59,21 +59,43 @@ func TestRuntimeSettingsLayout(t *testing.T) {
 				v.Frame()
 				const version = "finewine-26.3-3.3.0-r3"
 				const notice = "发现新版本 finewine-26.3-3.4.0-r1"
-				id, status := rect(version), rect(notice)
 				var idWidth, noticeWidth float32
 				ui.NewTester(func(c *ui.Context) {
 					idWidth, _ = c.MeasureText(0, ui.Span{Text: version, Font: globalFontFamily, Size: 12})
 					noticeWidth, _ = c.MeasureText(0, ui.Span{Text: notice, Font: globalFontFamily, Size: fontBody})
 				}, size[0], size[1])
-				if id.W < idWidth || status.W < noticeWidth {
-					t.Fatalf("clipped version or notice: %v/%v, %v/%v", id.W, idWidth, status.W, noticeWidth)
+				checkLayout := func() {
+					t.Helper()
+					id, status := rect(version), rect(notice)
+					check, update := rect(checkLabel), rect("更新运行环境")
+					if id.W < idWidth || status.W < noticeWidth ||
+						check.W != settingsButtonHeight || check.H != settingsButtonHeight || check.Y != update.Y ||
+						check.X+check.W >= update.X || update.X+update.W > float32(size[0]) || update.W < 6*fontBody+2*space4 ||
+						max(id.X+id.W+space2, status.X+status.W) >= check.X {
+						t.Fatalf("clipped or overlapping at sidebar width %v: badge end %v, notice width %v/%v, check %+v, update %+v",
+							rect("游戏导航").W, id.X+id.W+space2, status.W, noticeWidth, check, update)
+					}
 				}
-				check, update := rect(checkLabel), rect("更新运行环境")
-				t.Logf("ID %+v status %+v check %+v update %+v", id, status, check, update)
-				if check.W != settingsButtonHeight || check.H != settingsButtonHeight || check.Y != update.Y ||
-					check.X+check.W >= update.X || update.X+update.W > float32(size[0]) ||
-					max(id.X+id.W+space2, status.X+status.W) >= check.X {
-					t.Fatal("runtime content or controls overlap")
+				checkLayout()
+				for _, toggle := range []string{"收起侧边栏", "展开侧边栏"} {
+					start := rect("游戏导航").W
+					v.press(t, toggle, "")
+					checkLayout()
+					id := rect(version)
+					t.Logf("%s first frame: sidebar %v, badge end %v, notice width %v, check X %v",
+						toggle, rect("游戏导航").W, id.X+id.W+space2, rect(notice).W, rect(checkLabel).X)
+					for frame := range 16 {
+						v.Advance(16 * time.Millisecond)
+						checkLayout()
+						if frame == 3 {
+							if w := rect("游戏导航").W; w <= collapsedSidebarWidth || w >= sidebarWidth {
+								t.Fatalf("%s did not animate: %v", toggle, w)
+							}
+						}
+					}
+					if rect("游戏导航").W == start {
+						t.Fatalf("%s did not change sidebar width", toggle)
+					}
 				}
 				v.press(t, checkLabel, "check")
 				v.press(t, "更新运行环境", "update")

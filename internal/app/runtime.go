@@ -193,21 +193,26 @@ func (a *App) runtimeSettings(c *ui.Context) {
 			}
 		}
 	}
-	// Reclaim label and page padding when the full version and both actions share a narrow row.
+	const labelWidth = 6*fontBodyLg + space3
 	const actionWidth = settingsButtonHeight + space2 + 6*fontBody + 2*space4
-	const minWidth = settingsLabelWidth + 2*space6 + runtimeValueMinWidth + actionWidth
-	width, _ := c.Size()
-	available := width - float32(a.Presentation().SidebarWidth) - 2*pagePadding
-	shortfall := max(0, minWidth-available)
-	inset := min(shortfall, settingsLabelWidth+space6-6*fontBodyLg-space3)
-	outer := (shortfall - inset) / 2
-	ui.Column(c).MaxWidth(settingsMaxWidth).Gap(space4).Margin(0, -outer).Children(func() {
+	const minWidth = labelWidth + runtimeValueMinWidth + space6 + actionWidth
+	// Shrink the label gutter first as the sidebar moves.
+	const inset = settingsLabelWidth + space6 - labelWidth
+	value := func(build func()) {
+		ui.Row(c).Margin(0, 0, 0, -inset).Children(func() {
+			ui.Box(c).Basis(inset).Shrink(1)
+			ui.Column(c).Basis(runtimeValueMinWidth).Grow(1).Shrink(0).Gap(space1).Children(build)
+		})
+	}
+	ui.Column(c).FillWidth().MinWidth(minWidth).MaxWidth(settingsMaxWidth).AlignSelf(ui.Center).Gap(space4).Children(func() {
 		a.settingsRow(c, "runtime-settings", "游戏运行环境", func() {
-			ui.Column(c).Margin(0, 0, 0, -inset).Gap(space1).Children(func() {
+			if !ready {
 				a.runtimeDetails(c, true)
-				if ready {
-					ui.Text(c, status).SingleLine().Height(space5).FontSize(fontBody).TextColor(color)
-				}
+				return
+			}
+			value(func() {
+				a.runtimeDetails(c, true)
+				ui.Text(c, status).SingleLine().Height(space5).FontSize(fontBody).TextColor(color)
 			})
 		}, func() {
 			if !ready {
@@ -217,7 +222,7 @@ func (a *App) runtimeSettings(c *ui.Context) {
 			}
 		}, extra)
 		a.settingsRow(c, "runtime-cache", "启动缓存", func() {
-			ui.Column(c).Margin(0, 0, 0, -inset).Children(func() {
+			value(func() {
 				a.runtimeRepairMessage(c)
 			})
 		}, func() {
