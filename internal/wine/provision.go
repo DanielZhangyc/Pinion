@@ -237,7 +237,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		return Runtime{}, descErr
 	}
 	version := filepath.Join(root, descriptor.ID)
-	var withdrawn os.FileInfo
+	var unpublished os.FileInfo
 	var retryErr error
 	if versionInfo, err := os.Lstat(version); err == nil {
 		// A crash may leave a fully validated version before current is published.
@@ -254,15 +254,19 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if err != nil {
 			return Runtime{}, err
 		}
-		activated, err := options.activate(ctx, root, descriptor, remote || delta != nil, "", delta)
-		if activated {
-			report("ready", 1, 1)
-			return runtime, err
+		// An offline retry must install its own archive, never activate a pending remote delta.
+		if remote || delta == nil {
+			activated, err := options.activate(ctx, root, descriptor, remote, "", delta)
+			if activated {
+				report("ready", 1, 1)
+				return runtime, err
+			}
+			if !errors.Is(err, ErrDeltaWithdrawn) || !canRetryFull(err) {
+				return Runtime{}, err
+			}
+			retryErr = err
 		}
-		if !errors.Is(err, ErrDeltaWithdrawn) || !canRetryFull(err) {
-			return Runtime{}, err
-		}
-		withdrawn, retryErr = versionInfo, err
+		unpublished = versionInfo
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Runtime{}, err
 	}
@@ -294,8 +298,11 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if ctx.Err() != nil {
 			return Runtime{}, ctx.Err()
 		}
-		if _, checkErr := inspectCurrent(ctx, root, ""); checkErr != nil {
-			return Runtime{}, checkErr
+		// Only a delta attempted in this call could have encountered new source damage.
+		if unpublished == nil {
+			if _, checkErr := inspectCurrent(ctx, root, ""); checkErr != nil {
+				return Runtime{}, checkErr
+			}
 		}
 		if checkErr := options.RemoteTarget.checkAuthorized(ctx, root, descriptor); checkErr != nil {
 			return Runtime{}, checkErr
@@ -303,31 +310,31 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if markErr := rememberFull(marker); markErr != nil {
 			return Runtime{}, markErr
 		}
-		if withdrawn != nil {
-			info, err := os.Lstat(version)
-			if err != nil {
-				return Runtime{}, err
-			}
-			if !os.SameFile(info, withdrawn) || active.Root == version {
-				return Runtime{}, os.ErrPermission
-			}
-			stage, err := os.MkdirTemp(root, ".install-*")
-			if err != nil {
-				return Runtime{}, err
-			}
-			if err := os.Rename(version, filepath.Join(stage, "payload")); err != nil {
-				return Runtime{}, errors.Join(err, os.Remove(stage))
-			}
-			if err := os.RemoveAll(stage); err != nil {
-				return Runtime{}, err
-			}
+	}
+	if unpublished != nil {
+		info, err := os.Lstat(version)
+		if err != nil {
+			return Runtime{}, err
 		}
-		if progress != nil {
-			progress(ProvisionProgress{Stage: "fallback", Message: fmt.Sprintf("增量更新无法应用（%s），将切换为完整运行环境包（%s）。", retryErr, descriptor.ID), Total: descriptor.Size})
+		if !os.SameFile(info, unpublished) || active.Root == version {
+			return Runtime{}, os.ErrPermission
+		}
+		stage, err := os.MkdirTemp(root, ".install-*")
+		if err != nil {
+			return Runtime{}, err
+		}
+		if err := os.Rename(version, filepath.Join(stage, "payload")); err != nil {
+			return Runtime{}, errors.Join(err, os.Remove(stage))
+		}
+		if err := os.RemoveAll(stage); err != nil {
+			return Runtime{}, err
 		}
 	}
+	if retryErr != nil && progress != nil {
+		progress(ProvisionProgress{Stage: "fallback", Message: fmt.Sprintf("增量更新无法应用（%s），将切换为完整运行环境包（%s）。", retryErr, descriptor.ID), Total: descriptor.Size})
+	}
 	rt, err := options.installPackage(ctx, root, archive, descriptor, remote, "", nil, report)
-	if rt.ID() != "" && (remote || retryErr != nil) {
+	if rt.ID() != "" && (remote || unpublished != nil) {
 		if removeErr := os.Remove(marker); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			err = errors.Join(err, removeErr)
 		}
@@ -382,6 +389,10 @@ func cleanupStages(root, active string) error {
 		children, err := os.ReadDir(stage)
 		if err != nil {
 			return err
+		}
+		// Before publication, ReadDir lists the temporary origin file before payload.
+		if kind == ".install" && len(children) == 2 && children[0].Name() == "origin" && children[0].Type().IsRegular() {
+			children = children[1:]
 		}
 		if len(children) > 1 {
 			continue
