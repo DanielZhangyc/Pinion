@@ -33,12 +33,6 @@ Pinion 是面向 Apple Silicon Mac 的非官方启动器，目前支持《明日
 
 从 [GitHub Releases](https://github.com/DanielZhangyc/Pinion/releases/latest) 下载 DMG，将 `Pinion.app` 拖入“应用程序”目录即可使用。也可按[构建指南](CONTRIBUTING.md#构建应用)从源码构建。
 
-如果 macOS 提示“应用已损坏”或阻止打开，确认安装包来自本仓库 Release 后，在终端执行：
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Pinion.app
-```
-
 1. 首次打开时，Pinion 会复用兼容的 FineWine 运行环境。全新安装需联网下载约 463 MiB 的运行包，建议预留至少 2 GB 可用空间。下载中断后可以继续。缺少 Rosetta 时，按应用提示安装。
 2. 在设置中选择游戏下载目录，进入游戏页下载所需游戏。明日方舟可在游戏页切换官服或 B 服。
 3. 下载完成后点击“启动游戏”。首次启动会自动创建容器；终末地还会联网准备官方启动组件。
