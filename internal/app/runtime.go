@@ -6,27 +6,6 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// RuntimeState is shared by both game pages and published on the UI thread.
-type RuntimeState struct {
-	Stage, ID, Error      string
-	DoneBytes, TotalBytes int64
-}
-
-func (a *App) SetRuntime(state RuntimeState) { a.runtime = state }
-func (a *App) RuntimeReady() bool {
-	return a.runtime.Stage == "ready" && a.runtimeRepair.Stage != "repairing"
-}
-func (a *App) OnRuntimeAction(fn func())  { a.onRuntimeAction = fn }
-func (a *App) OnInstallRosetta(fn func()) { a.onInstallRosetta = fn }
-
-func (s RuntimeState) busy() bool {
-	switch s.Stage {
-	case "checking", "downloading", "verifying", "extracting", "pausing":
-		return true
-	}
-	return false
-}
-
 func (a *App) runtimeDetails(c *ui.Context, expanded bool) {
 	s := a.runtime
 	if s.Stage == "ready" && !expanded {

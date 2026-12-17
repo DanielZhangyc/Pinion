@@ -18,8 +18,9 @@ func (r *runtimeSetup) repair() {
 		return
 	}
 	r.screen.SetRuntimeRepair(app.RuntimeRepairState{Stage: "repairing"})
-	go func() {
-		ctx, cancel := context.WithTimeout(r.ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(r.ctx, time.Minute)
+	r.cancel = cancel
+	r.workers.Go(func() {
 		defer cancel()
 		result, err := repairRuntimeLaunchCache(ctx)
 		state := app.RuntimeRepairState{Stage: "completed", Message: "启动缓存检查完成，未发现损坏。"}
@@ -36,8 +37,11 @@ func (r *runtimeSetup) repair() {
 		} else if result.BackupPath != "" {
 			log.Printf("repaired %d launch cache bundles; backup: %s", result.Repaired, result.BackupPath)
 		}
-		r.update(func() { r.screen.SetRuntimeRepair(state) })
-	}()
+		r.update(func() {
+			r.cancel = nil
+			r.screen.SetRuntimeRepair(state)
+		})
+	})
 }
 
 // Use the same locks as launch and installation, in a fixed order. Both games

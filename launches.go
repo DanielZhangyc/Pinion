@@ -24,6 +24,7 @@ import (
 // All fields except the immutable services/context belong to the UI thread.
 // store is goroutine-safe and shared across controllers.
 type launches struct {
+	probeGeneration  uint64
 	window           *mygo.Window
 	screen           *app.App
 	ctx              context.Context
@@ -111,9 +112,9 @@ func startLaunches(window *mygo.Window, screen *app.App, store *settings.Store, 
 	screen.OnLaunch(l.start)
 	screen.OnLaunchModeChange(l.setMode)
 	screen.OnOpenLaunchLog(l.openLog)
-	window.OnFocus(func() { go l.probeAutomationRuntime() })
+	window.OnFocus(l.probeAutomationRuntime)
 	go l.loadInitialModes()
-	go l.probeAutomationRuntime()
+	l.probeAutomationRuntime()
 	go l.monitor()
 	return l, nil
 }
@@ -141,6 +142,11 @@ func (l *launches) loadInitialModes() {
 }
 
 func (l *launches) probeAutomationRuntime() {
+	l.probeGeneration++
+	go l.loadAutomationRuntime(l.probeGeneration)
+}
+
+func (l *launches) loadAutomationRuntime(generation uint64) {
 	ctx, cancel := context.WithTimeout(l.ctx, 15*time.Second)
 	defer cancel()
 	prefs, err := l.store.Load()
@@ -160,9 +166,13 @@ func (l *launches) probeAutomationRuntime() {
 		state.Available = true
 		state.ID = rt.ID()
 	}
-	l.update(func() {
+	l.update(func() { l.publishAutomationRuntime(generation, state) })
+}
+
+func (l *launches) publishAutomationRuntime(generation uint64, state app.AutomationRuntimeState) {
+	if generation == l.probeGeneration {
 		l.screen.SetAutomationRuntime(state)
-	})
+	}
 }
 
 func (l *launches) saveMode(game, mode, resolution string) error {
@@ -192,7 +202,7 @@ func (l *launches) setMode(game, mode, resolution string) {
 			return
 		}
 		if mode == string(settings.LaunchModeAutomation) {
-			go l.probeAutomationRuntime()
+			l.update(l.probeAutomationRuntime)
 		}
 	}()
 }

@@ -134,6 +134,9 @@ func downloadPackage(ctx context.Context, full PackageDescriptor, root string, f
 			return err
 		}
 		if offset >= d.Size {
+			if offset == d.Size {
+				report("downloading", offset, d.Size)
+			}
 			return nil
 		}
 		if err := checkSpace(root, d.Size-offset, d.UnpackedSize); err != nil {
@@ -148,24 +151,24 @@ func downloadPackage(ctx context.Context, full PackageDescriptor, root string, f
 			return err
 		}
 		retry, err := downloadAttempt(ctx, d, root, file, offset, report, time.Minute)
-		syncErr := file.Sync()
-		if ctx.Err() != nil {
-			return errors.Join(ctx.Err(), syncErr)
+		if syncErr := file.Sync(); syncErr != nil {
+			return syncErr
 		}
-		if syncErr != nil {
-			return errors.Join(err, syncErr)
-		}
-		if err == nil {
+		// The last read can fall inside the progress throttle. Publish durable
+		// bytes before entering backoff, which can itself be canceled.
+		if err == nil && ctx.Err() == nil {
 			return nil
 		}
-		if !retry {
-			info, statErr := file.Stat()
-			if statErr != nil {
-				return errors.Join(err, statErr)
-			}
-			if info.Size() == 0 {
-				return err
-			}
+		info, statErr := file.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		report("downloading", info.Size(), d.Size)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !retry && info.Size() == 0 {
+			return err
 		}
 		if !retry || attempt == 3 {
 			return fmt.Errorf("下载 FineWine 运行环境失败（%w），已保留已下载进度，可稍后继续准备。", err)
