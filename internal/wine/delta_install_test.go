@@ -135,7 +135,7 @@ func TestDeltaInstall(t *testing.T) {
 	r := testRelease(d.ID)
 	r.Size, r.SHA256, r.ManifestSHA256, r.UnpackedSize = d.Size, d.SHA256, d.ManifestSHA256, d.UnpackedSize
 	r.Deltas = []ChannelDelta{*delta}
-	for _, mode := range []string{"ok", "missing", "changed", "unsafe", "swap", "critical", "withdraw", "release", "404", "pause", "corrupt", "403", "preferFull", "equal", "cancel", "fresh"} {
+	for _, mode := range []string{"ok", "missing", "changed", "unsafe", "swap", "critical", "withdraw", "release", "404", "pause", "corrupt", "403", "preferFull", "equal", "cancel", "fresh", "resume", "resumeWithdraw", "alreadyActive", "replacePart"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := WithAppVersion(t.Context(), "0.4.0")
 			root := filepath.Join(t.TempDir(), "Runtime")
@@ -158,6 +158,35 @@ func TestDeltaInstall(t *testing.T) {
 			shared := filepath.Join(old.Root, "media/shared")
 			var prefix int
 			switch mode {
+			case "resume", "resumeWithdraw", "alreadyActive":
+				payload := filepath.Join(t.TempDir(), "payload")
+				if err := os.Mkdir(payload, 0700); err != nil {
+					t.Fatal(err)
+				}
+				file, err := os.Open(archive)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = rebuildPackage(ctx, file, payload, d, old.Root, delta, func(string, int64, int64) {})
+				if err := errors.Join(err, file.Close()); err != nil {
+					t.Fatal(err)
+				}
+				// Simulate process exit between the two publication renames.
+				if err := publishPayload(payload, filepath.Join(root, d.ID), delta); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "alreadyActive" {
+					if _, err := activatePackage(root, d.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode != "resume" {
+					without := r
+					without.Deltas = nil
+					if _, err := acceptChannel(ctx, root, testEnvelope(t, key, 2, without)); err != nil {
+						t.Fatal(err)
+					}
+				}
 			case "missing":
 				err = os.Remove(shared)
 			case "changed":
@@ -207,7 +236,7 @@ func TestDeltaInstall(t *testing.T) {
 					case "403":
 						w.WriteHeader(403)
 						return
-					case "corrupt":
+					case "corrupt", "replacePart":
 						if _, err := io.Copy(w, bytes.NewReader(make([]byte, len(data)))); err != nil {
 							t.Error(err)
 						}
@@ -227,7 +256,16 @@ func TestDeltaInstall(t *testing.T) {
 			defer cancel()
 			var notices int
 			var copying, revoked, verified bool
+			part := filepath.Join(root, ".downloads", delta.SHA256+".tar.gz.part")
 			rt, err := Provision(run, opts, func(progress ProvisionProgress) {
+				if mode == "replacePart" && progress.Stage == "verifying" && progress.Completed == 0 && progress.Total == delta.Size {
+					if err := os.Rename(part, part+".old"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(part, []byte("replacement"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if mode == "swap" && progress.Stage == "verifying" && progress.Completed == 0 {
 					outside := filepath.Join(t.TempDir(), "old")
 					if err := os.Rename(old.Root, outside); err != nil {
@@ -275,6 +313,14 @@ func TestDeltaInstall(t *testing.T) {
 				rt, err = Provision(ctx, opts, nil)
 			}
 			switch mode {
+			case "replacePart":
+				if !errors.Is(err, os.ErrPermission) || notices != 0 || fullGET.Load() != 0 || prefixFile(t, filepath.Dir(part), filepath.Base(part)) != "replacement" {
+					t.Fatalf("cleanup error %v notices %d full %d", err, notices, fullGET.Load())
+				}
+				if _, err := os.Lstat(filepath.Join(root, ".full-"+d.SHA256)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				return
 			case "unsafe", "swap", "critical", "release", "403", "cancel":
 				if err == nil || notices != 0 || fullGET.Load() != 0 {
 					t.Fatalf("unexpected fallback %v %d %d", err, notices, fullGET.Load())
@@ -297,6 +343,14 @@ func TestDeltaInstall(t *testing.T) {
 				t.Fatal(rt, err)
 			}
 			switch mode {
+			case "resume", "resumeWithdraw", "alreadyActive":
+				want := 0
+				if mode == "resumeWithdraw" {
+					want = 1
+				}
+				if int(fullGET.Load()) != want || deltaGET.Load() != 0 || notices != want {
+					t.Fatal(fullGET.Load(), deltaGET.Load(), notices)
+				}
 			case "ok", "equal":
 				if !verified || !copying || fullGET.Load() != 0 || deltaGET.Load() != 1 || notices != 0 {
 					t.Fatal(verified, copying, fullGET.Load(), deltaGET.Load(), notices)

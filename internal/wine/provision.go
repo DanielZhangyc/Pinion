@@ -237,7 +237,9 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		return Runtime{}, descErr
 	}
 	version := filepath.Join(root, descriptor.ID)
-	if _, err := os.Lstat(version); err == nil {
+	var withdrawn os.FileInfo
+	var retryErr error
+	if versionInfo, err := os.Lstat(version); err == nil {
 		// A crash may leave a fully validated version before current is published.
 		// Revalidate it against the descriptor's pinned manifest without replacing
 		// any existing file, then finish activation under the same install lock.
@@ -248,12 +250,19 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if err := ctx.Err(); err != nil {
 			return Runtime{}, err
 		}
-		activated, err := options.activate(ctx, root, descriptor, remote, "", nil)
-		if !activated {
+		delta, err := pendingDelta(version)
+		if err != nil {
 			return Runtime{}, err
 		}
-		report("ready", 1, 1)
-		return runtime, err
+		activated, err := options.activate(ctx, root, descriptor, remote || delta != nil, "", delta)
+		if activated {
+			report("ready", 1, 1)
+			return runtime, err
+		}
+		if !errors.Is(err, ErrDeltaWithdrawn) || !canRetryFull(err) {
+			return Runtime{}, err
+		}
+		withdrawn, retryErr = versionInfo, err
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Runtime{}, err
 	}
@@ -268,17 +277,20 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	}
 	marker := filepath.Join(root, ".full-"+descriptor.SHA256)
 	var delta *ChannelDelta
-	if options.RemoteTarget != nil {
+	if retryErr == nil && options.RemoteTarget != nil {
 		delta, err = selectDelta(ctx, root, active, options.RemoteTarget, marker)
 		if err != nil {
 			return Runtime{}, err
 		}
 	}
-	if delta != nil {
+	if delta != nil && retryErr == nil {
 		rt, err := options.installPackage(ctx, root, archive, descriptor, true, active.Root, delta, report)
 		if rt.ID() != "" || !canRetryFull(err) {
 			return rt, err
 		}
+		retryErr = err
+	}
+	if retryErr != nil {
 		if ctx.Err() != nil {
 			return Runtime{}, ctx.Err()
 		}
@@ -291,12 +303,31 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if markErr := rememberFull(marker); markErr != nil {
 			return Runtime{}, markErr
 		}
+		if withdrawn != nil {
+			info, err := os.Lstat(version)
+			if err != nil {
+				return Runtime{}, err
+			}
+			if !os.SameFile(info, withdrawn) || active.Root == version {
+				return Runtime{}, os.ErrPermission
+			}
+			stage, err := os.MkdirTemp(root, ".install-*")
+			if err != nil {
+				return Runtime{}, err
+			}
+			if err := os.Rename(version, filepath.Join(stage, "payload")); err != nil {
+				return Runtime{}, errors.Join(err, os.Remove(stage))
+			}
+			if err := os.RemoveAll(stage); err != nil {
+				return Runtime{}, err
+			}
+		}
 		if progress != nil {
-			progress(ProvisionProgress{Stage: "fallback", Message: fmt.Sprintf("增量更新无法应用（%s），将切换为完整运行环境包（%s）。", err, descriptor.ID), Total: descriptor.Size})
+			progress(ProvisionProgress{Stage: "fallback", Message: fmt.Sprintf("增量更新无法应用（%s），将切换为完整运行环境包（%s）。", retryErr, descriptor.ID), Total: descriptor.Size})
 		}
 	}
 	rt, err := options.installPackage(ctx, root, archive, descriptor, remote, "", nil, report)
-	if rt.ID() != "" && remote {
+	if rt.ID() != "" && (remote || retryErr != nil) {
 		if removeErr := os.Remove(marker); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			err = errors.Join(err, removeErr)
 		}
@@ -450,7 +481,7 @@ func (o ProvisionOptions) activate(ctx context.Context, root string, d PackageDe
 	}
 	if payload != "" {
 		version := filepath.Join(root, id)
-		if err := os.Rename(payload, version); err != nil {
+		if err := publishPayload(payload, version, delta); err != nil {
 			return false, err
 		}
 		defer func() {
@@ -459,7 +490,11 @@ func (o ProvisionOptions) activate(ctx context.Context, root string, d PackageDe
 			}
 		}()
 	}
-	return activatePackage(root, id)
+	activated, err := activatePackage(root, id)
+	if activated && delta != nil {
+		err = errors.Join(err, os.Remove(pendingPath(filepath.Join(root, id))))
+	}
+	return activated, err
 }
 
 func activatePackage(root, id string) (activated bool, resultErr error) {

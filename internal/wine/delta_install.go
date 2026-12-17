@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -85,6 +86,12 @@ func selectDelta(ctx context.Context, root string, active Runtime, target *Chann
 func rememberFull(path string) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			info, statErr := os.Lstat(path)
+			if statErr == nil && info.Mode().IsRegular() {
+				return nil
+			}
+		}
 		return err
 	}
 	return errors.Join(f.Sync(), f.Close())
@@ -92,11 +99,52 @@ func rememberFull(path string) error {
 
 func canRetryFull(err error) bool {
 	var errno syscall.Errno
-	if errors.As(err, &errno) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errUnsafeSource) {
+	if errors.As(err, &errno) || errors.Is(err, os.ErrPermission) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errUnsafeSource) {
 		return false
 	}
 	var corrupt flate.CorruptInputError
 	return errors.Is(err, ErrDeltaWithdrawn) || errors.Is(err, errObjectNotFound) || errors.Is(err, errPackageMismatch) || errors.Is(err, errReuseMismatch) || errors.Is(err, errArchiveContent) || errors.Is(err, errFileDigestMismatch) || errors.Is(err, tar.ErrHeader) || errors.Is(err, gzip.ErrChecksum) || errors.Is(err, gzip.ErrHeader) || errors.As(err, &corrupt)
+}
+
+func pendingPath(version string) string {
+	return filepath.Join(filepath.Dir(version), ".pending-delta-"+filepath.Base(version))
+}
+
+// Record the exact signed object before the version becomes visible. A crash
+// before the rename leaves no version, so the next publication replaces it.
+func publishPayload(payload, version string, delta *ChannelDelta) error {
+	path := pendingPath(version)
+	if delta == nil {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		data, err := json.Marshal(delta)
+		if err != nil {
+			return err
+		}
+		tmp := filepath.Join(filepath.Dir(payload), "origin")
+		if err := os.WriteFile(tmp, data, 0600); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			return err
+		}
+	}
+	return os.Rename(payload, version)
+}
+
+func pendingDelta(version string) (*ChannelDelta, error) {
+	file, err := os.OpenFile(pendingPath(version), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var delta ChannelDelta
+	err = json.NewDecoder(io.LimitReader(file, 64<<10)).Decode(&delta)
+	return &delta, errors.Join(err, file.Close())
 }
 
 func (options ProvisionOptions) installPackage(ctx context.Context, root, archive string, d PackageDescriptor, remote bool, source string, delta *ChannelDelta, report func(string, int64, int64)) (result Runtime, resultErr error) {
