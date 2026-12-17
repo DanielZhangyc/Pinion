@@ -189,7 +189,7 @@ func TestRuntimeChannelControls(t *testing.T) {
 				{"current", "当前运行环境已是最新", "", "", false},
 				{"checkFailed", "", "检查运行环境更新失败", "", false},
 				{"withdrawn", "", "runtime release no longer authorized", "", false},
-				{"available", "发现新版本运行环境 " + updateID, "", "更新运行环境", false},
+				{"available", "发现新版本 " + updateID, "", "更新运行环境", false},
 				{"starting", "正在下载运行环境更新", "", "暂停更新", true},
 				{"downloading", "正在下载运行环境更新", "", "暂停更新", true},
 				{"pausing", "正在暂停", "", "暂停更新", true},

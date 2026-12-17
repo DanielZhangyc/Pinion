@@ -49,16 +49,25 @@ func (a *App) runtimeRepairButton(c *ui.Context) {
 
 func (a *App) runtimeRepairMessage(c *ui.Context) {
 	t := c.Theme()
-	message := a.runtimeRepair.Message
-	if reason := a.runtimeRepairBlocked(); reason != "" && a.runtimeRepair.Stage != "repairing" {
-		message = reason
-	}
-	if message == "" {
-		return
-	}
-	color := t.TextMuted
-	if a.runtimeRepair.Stage == "failed" {
-		color = t.Danger
-	}
-	ui.Text(c, message).FillWidth().FontSize(fontBody).FontWeight(weightRegular).TextColor(color)
+	s := a.runtimeRepair
+	ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
+		message, color := s.Message, t.TextMuted
+		switch blocked := a.runtimeRepairBlocked(); {
+		case s.Stage == "repairing":
+			statusDot(c, t.Accent)
+			message = "正在检查启动缓存…"
+		case blocked != "":
+			message = blocked
+		case s.Stage == "completed":
+			statusDot(c, t.Success)
+			color = t.Text
+		case s.Stage == "failed":
+			statusDot(c, t.Danger)
+			color = t.Danger
+		default:
+			message = "游戏启动失败时可清理并重建 Wine 启动缓存"
+		}
+		text := ui.Text(c, message).SingleLine().FontSize(fontBody).FontWeight(weightRegular).TextColor(color)
+		tooltip(c, text, message)
+	})
 }

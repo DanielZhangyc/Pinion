@@ -6,11 +6,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *App) runtimeDetails(c *ui.Context, expanded bool) {
-	s := a.runtime
-	if s.Stage == "ready" && !expanded {
-		return
-	}
+func (s RuntimeState) status() string {
 	status := "正在检查运行环境"
 	switch s.Stage {
 	case "downloading", "fallback":
@@ -32,6 +28,15 @@ func (a *App) runtimeDetails(c *ui.Context, expanded bool) {
 	case "rosetta":
 		status = "需要安装 Rosetta"
 	}
+	return status
+}
+
+func (a *App) runtimeDetails(c *ui.Context, expanded bool) {
+	s := a.runtime
+	if s.Stage == "ready" && !expanded {
+		return
+	}
+	status := s.status()
 	t := c.Theme()
 	color := t.TextMuted
 	if s.Stage == "ready" && expanded {
@@ -81,18 +86,17 @@ func (a *App) runtimeDetails(c *ui.Context, expanded bool) {
 	}
 	ui.Row(c).Gap(space2).AlignItems(ui.Center).Children(func() {
 		statusDot(c, dotColor)
-		ui.Text(c, status).FontSize(fontBodyLg).FontWeight(weightRegular).TextColor(color)
+		ui.Text(c, status).FontSize(fontBodyLg).FontWeight(weightRegular).TextColor(color).SingleLine().Shrink(0)
+		if s.Stage == "ready" && s.ID != "" {
+			alpha := float32(.05)
+			if t.Dark {
+				alpha = .06
+			}
+			ui.Box(c).Shrink(0).Padding(2, space2).Radius(radiusSmall).Background(t.Text.Alpha(alpha)).Children(func() {
+				ui.Text(c, s.ID).SingleLine().FontSize(12).TextColor(t.TextMuted)
+			})
+		}
 	})
-	a.runtimeFeedback(c, s.Message, s.Error, s.Damaged)
-	if s.Stage == "ready" && s.ID != "" {
-		ui.Text(c, s.ID).FontSize(fontBody).FontWeight(weightRegular).TextColor(t.TextMuted)
-	}
-	if (s.busy() || s.Stage == "paused") && s.TotalBytes > 0 {
-		runtimeProgress(c, status, s.DoneBytes, s.TotalBytes)
-	}
-	if s.Stage == "ready" {
-		a.runtimeUpdateDetails(c)
-	}
 }
 
 func runtimeProgress(c *ui.Context, status string, done, total int64) {
@@ -122,9 +126,7 @@ func (a *App) runtimeFeedback(c *ui.Context, message, problem string, damaged bo
 	}
 }
 
-func (a *App) runtimeUpdateDetails(c *ui.Context) {
-	s := a.runtime
-	u := s.Update
+func (u RuntimeUpdateState) labels() (string, string) {
 	var status, action string
 	switch u.Stage {
 	case "checking":
@@ -132,7 +134,7 @@ func (a *App) runtimeUpdateDetails(c *ui.Context) {
 	case "current":
 		status = "当前运行环境已是最新"
 	case "available":
-		status, action = fmt.Sprintf("发现新版本运行环境 %s", u.ID), "更新运行环境"
+		status, action = fmt.Sprintf("发现新版本 %s", u.ID), "更新运行环境"
 	case "starting", "downloading", "fallback":
 		status, action = "正在下载运行环境更新", "暂停更新"
 	case "verifying":
@@ -148,26 +150,107 @@ func (a *App) runtimeUpdateDetails(c *ui.Context) {
 	case "resetting":
 		status = "正在重置损坏的运行环境"
 	}
-	if status != "" {
-		ui.Text(c, status).FillWidth().FontSize(fontBody).FontWeight(weightRegular).TextColor(c.Theme().TextMuted)
+	return status, action
+}
+
+const runtimeValueMinWidth = 280
+
+func (a *App) runtimeSettings(c *ui.Context) {
+	t := c.Theme()
+	s := a.runtime
+	u := s.Update
+	ready := s.Stage == "ready"
+	status, action := u.labels()
+	color := t.TextMuted
+	if u.Stage == "available" {
+		color = accentInkColor(t.Accent, t.Dark)
 	}
-	a.runtimeFeedback(c, u.Message, u.Error, u.Damaged)
-	if (u.Busy() || u.Stage == "paused") && u.TotalBytes > 0 {
-		runtimeProgress(c, status, u.DoneBytes, u.TotalBytes)
-	}
-	if u.Damaged || u.Stage == "resetting" {
-		return
-	}
-	if action != "" || s.onCheck != nil {
-		ui.Row(c).Gap(space2).AlignItems(ui.Center).Children(func() {
-			if action != "" {
-				a.runtimeButton(c, "runtime-update-"+action, action, true, u.Stage == "pausing" || a.runtimeRepair.Stage == "repairing", s.onUpdate)
+	message, problem, damaged := s.Message, s.Error, s.Damaged
+	done, total := s.DoneBytes, s.TotalBytes
+	progress := (s.busy() || s.Stage == "paused") && total > 0
+	if ready {
+		message, problem, damaged = u.Message, u.Error, u.Damaged
+		done, total = u.DoneBytes, u.TotalBytes
+		progress = (u.Busy() || u.Stage == "paused") && total > 0
+		if problem != "" {
+			w, h := c.MeasureText(0, ui.Span{Text: problem, Font: t.Font, Size: fontBody})
+			if w <= runtimeValueMinWidth && h <= space5 {
+				status, problem, color = problem, "", t.Danger
 			}
-			if s.onCheck != nil {
-				a.runtimeButton(c, "runtime-check", "检查运行环境更新", false, u.Stage == "checking", s.onCheck)
-			}
-		})
+		}
+	} else {
+		status = s.status()
 	}
+	var extra func()
+	if progress || message != "" || problem != "" || damaged || s.Error != "" {
+		extra = func() {
+			if ready && s.Error != "" {
+				ui.Text(c, s.Error).FillWidth().FontSize(fontBody).TextColor(t.Danger)
+			}
+			a.runtimeFeedback(c, message, problem, damaged)
+			if progress {
+				runtimeProgress(c, status, done, total)
+			}
+		}
+	}
+	// Reclaim label and page padding when the full version and both actions share a narrow row.
+	const actionWidth = settingsButtonHeight + space2 + 6*fontBody + 2*space4
+	const minWidth = settingsLabelWidth + 2*space6 + runtimeValueMinWidth + actionWidth
+	width, _ := c.Size()
+	available := width - float32(a.Presentation().SidebarWidth) - 2*pagePadding
+	shortfall := max(0, minWidth-available)
+	inset := min(shortfall, settingsLabelWidth+space6-6*fontBodyLg-space3)
+	outer := (shortfall - inset) / 2
+	ui.Column(c).MaxWidth(settingsMaxWidth).Gap(space4).Margin(0, -outer).Children(func() {
+		a.settingsRow(c, "runtime-settings", "游戏运行环境", func() {
+			ui.Column(c).Margin(0, 0, 0, -inset).Gap(space1).Children(func() {
+				a.runtimeDetails(c, true)
+				if ready {
+					ui.Text(c, status).SingleLine().Height(space5).FontSize(fontBody).TextColor(color)
+				}
+			})
+		}, func() {
+			if !ready {
+				a.runtimeActions(c)
+			} else if !damaged && u.Stage != "resetting" && (action != "" || s.onCheck != nil) {
+				a.runtimeUpdateActions(c, action)
+			}
+		}, extra)
+		a.settingsRow(c, "runtime-cache", "启动缓存", func() {
+			ui.Column(c).Margin(0, 0, 0, -inset).Children(func() {
+				a.runtimeRepairMessage(c)
+			})
+		}, func() {
+			a.runtimeRepairButton(c)
+		}, nil)
+	})
+}
+
+func (a *App) runtimeUpdateActions(c *ui.Context, action string) {
+	s := a.runtime
+	ui.Row(c).Gap(space2).AlignItems(ui.Center).Shrink(0).Children(func() {
+		if s.onCheck != nil {
+			const label = "检查运行环境更新"
+			button := ui.ButtonBase(c.Key("runtime-check")).Label(label).
+				Disabled(s.Update.Stage == "checking").OnClick(s.onCheck)
+			if action == "" {
+				button.Height(settingsButtonHeight).Padding(0, space4).Gap(space2)
+			} else {
+				button.Size(settingsButtonHeight, settingsButtonHeight).Center()
+				tooltip(c, button, label)
+			}
+			a.buttonFeedbackStyle(button, c.Theme(), buttonStyle{radius: radiusSmall})
+			button.Children(func() {
+				reicon(c, refreshIcon)
+				if action == "" {
+					ui.Text(c, "检查更新").FontSize(fontBody).FontWeight(weightMedium).SingleLine()
+				}
+			})
+		}
+		if action != "" {
+			a.runtimeButton(c, "runtime-update-"+action, action, true, s.Update.Stage == "pausing" || a.runtimeRepair.Stage == "repairing", s.onUpdate)
+		}
+	})
 }
 
 func (a *App) runtimeButton(c *ui.Context, key, label string, primary, disabled bool, action func()) {
@@ -179,7 +262,7 @@ func (a *App) runtimeButton(c *ui.Context, key, label string, primary, disabled 
 
 func (a *App) runtimeActions(c *ui.Context) {
 	s := a.runtime
-	if s.Stage == "ready" || s.Damaged || s.Stage == "resetting" {
+	if s.Damaged || s.Stage == "resetting" {
 		return
 	}
 	ui.Row(c).Gap(space2).Children(func() {

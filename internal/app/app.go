@@ -1349,22 +1349,6 @@ func (a *App) directorySettings(c *ui.Context) {
 	}, extra)
 }
 
-func (a *App) runtimeSettings(c *ui.Context) {
-	hasExtra := a.runtime.Stage != "ready" || a.runtimeRepair.Message != "" || a.runtimeRepairBlocked() != ""
-	var extra func()
-	if hasExtra {
-		extra = func() {
-			a.runtimeActions(c)
-			a.runtimeRepairMessage(c)
-		}
-	}
-	a.settingsRow(c, "runtime-settings", "游戏运行环境", func() {
-		a.runtimeDetails(c, true)
-	}, func() {
-		a.runtimeRepairButton(c)
-	}, extra)
-}
-
 func (a *App) settings(c *ui.Context) {
 	a.settingsGroup(c, "settings-group-general", "通用", func() {
 		a.accentSettings(c)
