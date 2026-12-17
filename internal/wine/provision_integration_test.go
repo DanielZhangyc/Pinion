@@ -93,8 +93,16 @@ func TestProvisionRealRuntime(t *testing.T) {
 	if err := os.Chmod(damage, info.Mode()); err != nil {
 		t.Fatal(err)
 	}
+	newInstallRoot := func() string {
+		t.Helper()
+		dir, err := os.MkdirTemp(t.TempDir(), "Runtime-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
 	// Cross-process installation uses the builder's .install.lock convention.
-	lockedRoot := t.TempDir()
+	lockedRoot := newInstallRoot()
 	lock, err := os.OpenFile(filepath.Join(lockedRoot, ".install.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +118,7 @@ func TestProvisionRealRuntime(t *testing.T) {
 		t.Fatalf("installation ignored builder lock: %v", provisionErr)
 	}
 	// Cancel while extracting the genuine package; incomplete payload is removed.
-	cancelRoot := t.TempDir()
+	cancelRoot := newInstallRoot()
 	cancelCtx, cancelExtraction := context.WithCancel(ctx)
 	_, err = Provision(cancelCtx, ProvisionOptions{InstallRoot: cancelRoot, ResourcesDir: resources}, func(p ProvisionProgress) {
 		if p.Stage == "extracting" && p.Completed > 0 {
@@ -137,7 +145,7 @@ func TestProvisionRealRuntime(t *testing.T) {
 	if err := errors.Join(writeErr, archive.Close()); err != nil {
 		t.Fatal(err)
 	}
-	corruptRoot := t.TempDir()
+	corruptRoot := newInstallRoot()
 	if _, err := Provision(ctx, ProvisionOptions{InstallRoot: corruptRoot, ResourcesDir: resources}, nil); err == nil {
 		t.Fatal("corrupt genuine archive was accepted")
 	}

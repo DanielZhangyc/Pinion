@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -101,6 +102,97 @@ func TestProvisionUpgradesOlderBundledRuntime(t *testing.T) {
 	}, nil)
 	if err != nil || noRes.ID() != "finewine-26.3-3.2.0-r1" {
 		t.Fatalf("Provision with missing resources = (%q, %v), want reuse", noRes.ID(), err)
+	}
+
+	for _, tc := range []struct{ name, id, target string }{
+		{"reuse backup", desc.ID, ".install-backup"},
+		{"reuse numeric", desc.ID, ".activate-123"},
+		{"reuse payload", desc.ID, ".install-123/payload"},
+		{"reuse via activation link", desc.ID, ".activate-123/current"},
+		{"reuse via payload link", desc.ID, ".install-123/payload/current"},
+		{"upgrade numeric", "finewine-26.3-1.2.5-r3", ".install-123"},
+		{"upgrade payload", "finewine-26.3-1.2.5-r3", ".install-123/payload"},
+	} {
+		t.Run("stage cleanup/"+tc.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "Runtime")
+			if err := os.MkdirAll(filepath.Join(root, ".downloads"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, ".install.lock"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			previous := filepath.Join(root, tc.target)
+			if err := os.MkdirAll(filepath.Dir(previous), 0700); err != nil {
+				t.Fatal(err)
+			}
+			existing := writeFakeRuntime(t, root, tc.id, true)
+			if err := os.Chmod(existing, 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := tc.target
+			if filepath.Base(previous) == "current" {
+				if err := os.Symlink(existing, previous); err != nil {
+					t.Fatal(err)
+				}
+				target = "alias"
+				if err := os.Symlink(tc.target, filepath.Join(root, target)); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Rename(existing, previous); err != nil {
+				t.Fatal(err)
+			}
+			current := filepath.Join(root, "current")
+			if err := os.Symlink(target, current); err != nil {
+				t.Fatal(err)
+			}
+			keep := []string{
+				".install-archive/payload/keep", ".activate-backup/keep", ".install-456/keep",
+				".downloads/" + strings.Repeat("a", 64) + ".tar.gz.part",
+			}
+			for _, name := range keep {
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, name), []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			install, err := os.MkdirTemp(root, ".install-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(install, "payload"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			activate, err := os.MkdirTemp(root, ".activate-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(desc.ID, filepath.Join(activate, "current")); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := Provision(ctx, ProvisionOptions{InstallRoot: root, ResourcesDir: resources}, nil)
+			if err != nil || got.ID() != desc.ID {
+				t.Errorf("Provision = (%q, %v), want %q", got.ID(), err, desc.ID)
+			}
+			if active, err := Open(ctx, current); err != nil || active.ID() != desc.ID {
+				t.Errorf("current = (%q, %v), want %q", active.ID(), err, desc.ID)
+			}
+			if old, err := Open(ctx, previous); err != nil || old.ID() != tc.id {
+				t.Errorf("previous = (%q, %v), want %q", old.ID(), err, tc.id)
+			}
+			for _, dir := range []string{install, activate} {
+				if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("stage %q not reclaimed: %v", dir, err)
+				}
+			}
+			for _, name := range keep {
+				if data, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(data) != "keep" {
+					t.Errorf("unrelated %q = (%q, %v)", name, data, err)
+				}
+			}
+		})
 	}
 
 	t.Run("unsafe root", func(t *testing.T) {

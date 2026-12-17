@@ -15,6 +15,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -178,22 +180,23 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 			return Runtime{}, err
 		}
 	}
-	if err := cleanupStages(root); err != nil {
-		return Runtime{}, err
-	}
-	resources, descriptor, descErr := resolveDescriptor()
 	// Another process can finish between the initial read and acquiring the lock.
-	if _, err := os.Lstat(current); err == nil {
-		runtime, err := Open(ctx, current)
+	var active Runtime
+	if _, statErr := os.Lstat(current); statErr == nil {
+		active, err = Open(ctx, current)
 		if err != nil {
 			return Runtime{}, fmt.Errorf("现有 FineWine 损坏，保留原文件以便检查：%w", err)
 		}
-		if descErr != nil || compareNatural(descriptor.ID, runtime.ID()) <= 0 {
-			report("ready", 1, 1)
-			return runtime, nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return Runtime{}, statErr
+	}
+	if err := cleanupStages(root, active.Root); err != nil {
 		return Runtime{}, err
+	}
+	resources, descriptor, descErr := resolveDescriptor()
+	if active.ID() != "" && (descErr != nil || compareNatural(descriptor.ID, active.ID()) <= 0) {
+		report("ready", 1, 1)
+		return active, nil
 	}
 	if descErr != nil {
 		return Runtime{}, descErr
@@ -293,16 +296,68 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	return runtime, err
 }
 
-func cleanupStages(root string) error {
+func cleanupStages(root, active string) error {
+	// Protect the runtime and any stages used by the chain of current links.
+	protected := strings.Split(strings.ToLower(active), string(filepath.Separator))
+	for link := filepath.Join(root, "current"); active != "" && link != active; {
+		info, err := os.Lstat(link)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			break
+		}
+		target, err := os.Readlink(link)
+		if err != nil {
+			return err
+		}
+		protected = append(protected, strings.Split(strings.ToLower(target), string(filepath.Separator))...)
+		if !filepath.IsAbs(target) {
+			dir, _ := filepath.Split(link)
+			target = dir + target
+		}
+		link = target
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.IsDir() && (strings.HasPrefix(entry.Name(), ".install-") || strings.HasPrefix(entry.Name(), ".activate-")) {
-			if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
-				return err
+		kind, suffix, _ := strings.Cut(entry.Name(), "-")
+		if !entry.IsDir() || kind != ".install" && kind != ".activate" || slices.Contains(protected, entry.Name()) {
+			continue
+		}
+		// MkdirTemp uses an unpadded decimal uint32.
+		n, err := strconv.ParseUint(suffix, 10, 32)
+		if err != nil || strconv.FormatUint(n, 10) != suffix {
+			continue
+		}
+		stage := filepath.Join(root, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode() != os.ModeDir|0700 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+			continue
+		}
+		children, err := os.ReadDir(stage)
+		if err != nil {
+			return err
+		}
+		if len(children) > 1 {
+			continue
+		}
+		if len(children) == 1 {
+			child := children[0]
+			if kind == ".install" && (child.Name() != "payload" || !child.IsDir()) {
+				continue
 			}
+			if kind == ".activate" && (child.Name() != "current" || child.Type()&os.ModeSymlink == 0) {
+				continue
+			}
+		}
+		if err := os.RemoveAll(stage); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -327,17 +382,17 @@ func cleanupReady(root string, rt Runtime, d PackageDescriptor) (resultErr error
 	if _, err := privateDirectory(root); err != nil {
 		return err
 	}
-	if err := cleanupStages(root); err != nil {
-		return err
-	}
-	if d.ID != rt.ID() {
-		return nil
-	}
 	current, err := filepath.EvalSymlinks(filepath.Join(root, "current"))
 	if err != nil {
 		return err
 	}
 	if current != rt.Root {
+		return nil
+	}
+	if err := cleanupStages(root, current); err != nil {
+		return err
+	}
+	if d.ID != rt.ID() {
 		return nil
 	}
 	downloads, file, err := openPart(root, d, false)
