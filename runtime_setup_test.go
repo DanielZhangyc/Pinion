@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,100 @@ import (
 	"pinion/internal/paths"
 	"pinion/internal/wine"
 )
+
+func TestMandatorySelectionAfterDamageOrPause(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	t.Setenv(paths.DataRootEnvironment, root)
+	digest := strings.Repeat("1", 64)
+	d := wine.PackageDescriptor{Schema: 1, ID: "r3", Archive: wine.PackageArchiveName, Size: 100, UnpackedSize: 200, SHA256: digest, ManifestSHA256: digest}
+	data, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, wine.PackageDescriptorName), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// An invalid app version guarantees that no request leaves the test.
+	r := runtimeSetup{version: "invalid"}
+	if target, err := r.mandatoryTarget(t.Context(), dir, nil); err != nil || target != nil {
+		t.Fatal("cold fallback", target, err)
+	}
+	t.Run("pinned", func(t *testing.T) {
+		pinned := &wine.ChannelTarget{}
+		if target, err := r.mandatoryTarget(t.Context(), dir, pinned); err == nil || target != pinned {
+			t.Fatal("lost signed target after failed check", target, err)
+		}
+	})
+	t.Run("damage", func(t *testing.T) {
+		if err := os.Mkdir(filepath.Join(root, "Runtime"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("missing", filepath.Join(root, "Runtime", "current")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.mandatoryTarget(t.Context(), dir, nil); err != nil {
+			t.Fatal("damage short-circuited channel selection", err)
+		}
+		if _, err := wine.Provision(t.Context(), wine.ProvisionOptions{ResourcesDir: dir}, nil); !errors.Is(err, wine.ErrRuntimeDamaged) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestOptionalCurrentDamageDisablesLaunch(t *testing.T) {
+	r := runtimeSetup{screen: app.New(), ctx: t.Context(), target: &wine.ChannelTarget{}}
+	r.publish(app.RuntimeState{Stage: "ready", ID: "r3"})
+	r.publishUpdate(app.RuntimeUpdateState{Stage: "starting", ID: "r4"})
+	damage := &wine.RuntimeDamageError{Kind: wine.DamageCurrent, TargetID: "r3", Reason: os.ErrInvalid}
+	r.finish(true, nil, wine.Runtime{}, runtimeProgress{}, damage)
+	if r.screen.RuntimeReady() || !r.state.Damaged || r.remote.Stage != "" || r.target == nil {
+		t.Fatal("S6 must block launch and keep the reinstall target", r.state, r.remote)
+	}
+	r.finish(false, damage, wine.Runtime{}, runtimeProgress{state: app.RuntimeState{Stage: "downloading"}}, context.Canceled)
+	if r.screen.RuntimeReady() || r.state.Stage != "paused" {
+		t.Fatal(r.state)
+	}
+}
+
+func TestIncompatibleUpdateReleasesTarget(t *testing.T) {
+	r := runtimeSetup{screen: app.New(), ctx: t.Context(), target: &wine.ChannelTarget{}}
+	r.publish(app.RuntimeState{Stage: "ready", ID: "r3"})
+	r.publishUpdate(app.RuntimeUpdateState{Stage: "starting", ID: "r4"})
+	r.finish(true, nil, wine.Runtime{}, runtimeProgress{}, wine.ErrRuntimeIncompatible)
+	if r.target != nil || r.remote.Stage != "withdrawn" || !r.screen.RuntimeReady() {
+		t.Fatal(r.remote)
+	}
+}
+
+func TestPauseAgainDuringPreflight(t *testing.T) {
+	for _, optional := range []bool{false, true} {
+		r := runtimeSetup{screen: app.New(), ctx: t.Context(), target: &wine.ChannelTarget{}}
+		if optional {
+			r.publish(app.RuntimeState{Stage: "ready", ID: "r3"})
+			r.publishUpdate(app.RuntimeUpdateState{Stage: "downloading", ID: "r4"})
+		}
+		r.finish(optional, nil, wine.Runtime{}, runtimeProgress{downloaded: 7, total: 100}, context.Canceled)
+		r.show(optional, app.RuntimeState{Stage: "pausing"})
+		r.finish(optional, nil, wine.Runtime{}, runtimeProgress{}, context.Canceled)
+		done, total := r.state.DoneBytes, r.state.TotalBytes
+		if optional {
+			done, total = r.remote.DoneBytes, r.remote.TotalBytes
+		}
+		if done != 7 || total != 100 {
+			t.Errorf("optional=%t: %d/%d", optional, done, total)
+		}
+		r.finish(optional, nil, wine.Runtime{}, runtimeProgress{total: 400}, context.Canceled)
+		r.finish(optional, nil, wine.Runtime{}, runtimeProgress{}, context.Canceled)
+		if optional && (r.remote.DoneBytes != 0 || r.remote.TotalBytes != 400) || !optional && (r.state.DoneBytes != 0 || r.state.TotalBytes != 400) {
+			t.Fatal("old delta bytes carried into full download")
+		}
+		r.target = &wine.ChannelTarget{}
+		r.finish(optional, nil, wine.Runtime{}, runtimeProgress{}, context.Canceled)
+		if r.remote.TotalBytes != 0 || r.state.TotalBytes != 0 {
+			t.Fatal("old progress carried into new target")
+		}
+	}
+}
 
 func TestRuntimeProgressAndPause(t *testing.T) {
 	var p runtimeProgress

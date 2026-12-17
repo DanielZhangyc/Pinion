@@ -1,11 +1,13 @@
 package wine
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -227,37 +230,44 @@ func TestPausedPartLastFrame(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer file.Close()
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				w.Header().Set("Content-Length", "100")
-				io.WriteString(w, "partial")
-				w.(http.Flusher).Flush()
-				if phase == "reading" {
-					<-req.Context().Done()
-				}
-			}))
-			defer server.Close()
-			go func() {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer server.Close()
+				transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return client, nil }}
+				old := packageClient
+				packageClient = &http.Client{Transport: transport}
+				defer func() { packageClient = old; transport.CloseIdleConnections() }()
+				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				for range 300 {
-					info, err := file.Stat()
-					if err != nil || info.Size() == 7 {
-						if phase == "backoff" {
-							time.Sleep(50 * time.Millisecond)
-						}
-						return
-					}
-					time.Sleep(time.Millisecond)
+				var done, total int64
+				result := make(chan error, 1)
+				go func() {
+					result <- downloadPackage(ctx, PackageDescriptor{URL: "http://localhost/part", Size: 100}, root, file, func(_ string, n, size int64) { done, total = n, size }, nil, nil)
+				}()
+				if _, err := http.ReadRequest(bufio.NewReader(server)); err != nil {
+					t.Fatal(err)
 				}
-			}()
-			var done, total int64
-			err = downloadPackage(ctx, PackageDescriptor{URL: server.URL, Size: 100}, root, file, func(_ string, n, size int64) {
-				done, total = n, size
-			}, nil, nil)
-			if !errors.Is(err, context.Canceled) || done != 7 || total != 100 {
-				t.Fatalf("paused %d/%d: %v", done, total, err)
-			}
+				if _, err := io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"); err != nil {
+					t.Fatal(err)
+				}
+				if phase == "backoff" {
+					server.Close()
+				}
+				// With virtual time stopped, the worker is blocked in the next
+				// HTTP read or in the retry timer after EOF and Sync.
+				synctest.Wait()
+				info, err := file.Stat()
+				if err != nil || info.Size() != 7 {
+					t.Fatal(info, err)
+				}
+				if phase == "reading" && done != 0 || phase == "backoff" && done != 7 {
+					t.Fatalf("unexpected progress before cancel: %d", done)
+				}
+				cancel()
+				if err := <-result; !errors.Is(err, context.Canceled) || done != 7 || total != 100 {
+					t.Fatalf("paused %d/%d: %v", done, total, err)
+				}
+			})
 		})
 	}
 }

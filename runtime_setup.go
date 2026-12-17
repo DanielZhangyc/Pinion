@@ -36,9 +36,15 @@ type runtimeSetup struct {
 	installed       wine.Runtime
 	remote          app.RuntimeUpdateState
 	target          *wine.ChannelTarget
+	paused          pausedDownload
 	damage          *wine.RuntimeDamageError
 	checkGeneration uint64
 	workers         sync.WaitGroup
+}
+
+type pausedDownload struct {
+	target      *wine.ChannelTarget
+	done, total int64
 }
 
 var errRosettaUnavailable = errors.New("Rosetta 尚不可用")
@@ -180,11 +186,19 @@ func (r *runtimeSetup) checked(generation uint64, target *wine.ChannelTarget, er
 	}
 }
 
-func (r *runtimeSetup) mandatoryTarget(ctx context.Context, dir string) (*wine.ChannelTarget, error) {
+func (r *runtimeSetup) mandatoryTarget(ctx context.Context, dir string, pinned *wine.ChannelTarget) (*wine.ChannelTarget, error) {
 	if r.dev {
 		return nil, nil
 	}
 	baseline, err := wine.ReadPackageDescriptor(filepath.Join(dir, wine.PackageDescriptorName))
+	if pinned != nil {
+		// Refresh the authorization watermark, but never replace a transfer
+		// with a different release or a baseline-only full download on error.
+		if err == nil {
+			_, err = r.channel(ctx, baseline)
+		}
+		return pinned, err
+	}
 	if err != nil {
 		// Provision permits an already installed runtime without a descriptor.
 		log.Printf("read runtime baseline: %v", err)
@@ -197,7 +211,8 @@ func (r *runtimeSetup) mandatoryTarget(ctx context.Context, dir string) (*wine.C
 	if err == nil && !current.OlderThan(baseline.ID) {
 		return nil, nil
 	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, wine.ErrRuntimeIncompatible) {
+	// Provision will surface S6 after selecting the release to reinstall.
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, wine.ErrRuntimeIncompatible) && !errors.Is(err, wine.ErrRuntimeDamaged) {
 		return nil, err
 	}
 	target, err := r.channel(ctx, baseline)
@@ -341,7 +356,7 @@ func (r *runtimeSetup) run(optional bool, prior *wine.RuntimeDamageError) {
 			if !optional {
 				err = checkTranslation(ctx)
 				if err == nil {
-					opts.RemoteTarget, err = r.mandatoryTarget(ctx, opts.ResourcesDir)
+					opts.RemoteTarget, err = r.mandatoryTarget(ctx, opts.ResourcesDir, opts.RemoteTarget)
 				}
 			}
 			if err == nil {
@@ -362,6 +377,7 @@ func (r *runtimeSetup) run(optional bool, prior *wine.RuntimeDamageError) {
 // the new ID when any later cleanup error is displayed.
 func (r *runtimeSetup) activated(id string, cleanupErr error) {
 	r.target = nil
+	r.paused = pausedDownload{}
 	r.publishUpdate(app.RuntimeUpdateState{})
 	r.publish(app.RuntimeState{Stage: "ready", ID: id})
 	if r.onReady != nil {
@@ -387,16 +403,25 @@ func (r *runtimeSetup) finish(optional bool, prior *wine.RuntimeDamageError, ins
 		return
 	}
 	s := app.RuntimeState{Stage: "failed", Message: progress.state.Message, Error: err.Error()}
+	if r.paused.target != r.target || progress.total > 0 {
+		r.paused = pausedDownload{}
+	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		s.Stage, s.Error = "paused", ""
-		s.DoneBytes, s.TotalBytes = progress.downloaded, progress.total
+		if progress.total > 0 {
+			r.paused = pausedDownload{target: r.target, done: progress.downloaded, total: progress.total}
+		}
+		s.DoneBytes, s.TotalBytes = r.paused.done, r.paused.total
 	case errors.Is(err, errRosettaUnavailable):
 		s.Stage, s.Error = "rosetta", "点击“安装 Rosetta”，在终端中按 Apple 提示完成安装，再返回 Pinion。"
-	case optional && errors.Is(err, wine.ErrReleaseWithdrawn):
+	case errors.Is(err, wine.ErrReleaseWithdrawn) || errors.Is(err, wine.ErrRuntimeIncompatible):
 		r.target = nil
-		r.publishUpdate(app.RuntimeUpdateState{Stage: "withdrawn", Error: err.Error()})
-		return
+		r.paused = pausedDownload{}
+		if optional {
+			r.publishUpdate(app.RuntimeUpdateState{Stage: "withdrawn", Error: err.Error()})
+			return
+		}
 	case prior != nil && progress.state.Stage == "":
 		r.damage = prior
 		s.Error = fmt.Sprintf("无法重置损坏的运行环境：%s", err)
@@ -410,6 +435,12 @@ func (r *runtimeSetup) finish(optional bool, prior *wine.RuntimeDamageError, ins
 		errors.As(err, &r.damage)
 	}
 	s.Damaged = r.damage != nil
+	if optional && s.Damaged && r.damage.Kind == wine.DamageCurrent {
+		// The current installation itself cannot launch. Keep the signed
+		// target for reset but move the rest of this job to mandatory setup.
+		r.publishUpdate(app.RuntimeUpdateState{})
+		optional = false
+	}
 	r.show(optional, s)
 }
 
