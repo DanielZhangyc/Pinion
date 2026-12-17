@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -17,6 +18,18 @@ import (
 	"pinion/internal/settings"
 	"pinion/internal/wine"
 )
+
+func TestLateAutomationRuntimeProbe(t *testing.T) {
+	l := launches{screen: new(app.App), probeGeneration: 2}
+	current := app.AutomationRuntimeState{ID: "r4", Available: true}
+	expected := new(app.App)
+	expected.SetAutomationRuntime(current)
+	l.publishAutomationRuntime(2, current)
+	l.publishAutomationRuntime(1, app.AutomationRuntimeState{Error: "previous runtime unavailable"})
+	if !reflect.DeepEqual(l.screen, expected) {
+		t.Fatal("late probe replaced current automation runtime")
+	}
+}
 
 func TestLockIdleGames(t *testing.T) {
 	root := t.TempDir()

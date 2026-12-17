@@ -215,6 +215,53 @@ func TestOversizeAndFailedResume(t *testing.T) {
 	}
 }
 
+func TestPausedPartLastFrame(t *testing.T) {
+	for _, phase := range []string{"reading", "backoff"} {
+		t.Run(phase, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Chmod(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.CreateTemp(root, "part")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Length", "100")
+				io.WriteString(w, "partial")
+				w.(http.Flusher).Flush()
+				if phase == "reading" {
+					<-req.Context().Done()
+				}
+			}))
+			defer server.Close()
+			go func() {
+				defer cancel()
+				for range 300 {
+					info, err := file.Stat()
+					if err != nil || info.Size() == 7 {
+						if phase == "backoff" {
+							time.Sleep(50 * time.Millisecond)
+						}
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+			var done, total int64
+			err = downloadPackage(ctx, PackageDescriptor{URL: server.URL, Size: 100}, root, file, func(_ string, n, size int64) {
+				done, total = n, size
+			}, nil, nil)
+			if !errors.Is(err, context.Canceled) || done != 7 || total != 100 {
+				t.Fatalf("paused %d/%d: %v", done, total, err)
+			}
+		})
+	}
+}
+
 func TestDownloadBudget(t *testing.T) {
 	var count atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

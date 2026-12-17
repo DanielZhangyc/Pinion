@@ -25,6 +25,8 @@ import (
 const PackageDescriptorName = "runtime-package.json"
 const PackageArchiveName = "finewine-runtime.tar.gz"
 
+func (r Runtime) OlderThan(id string) bool { return compareNatural(r.ID(), id) < 0 }
+
 var ErrProvisionBusy = errors.New("FineWine 安装正在进行，请稍后重试")
 var ErrPackageUnavailable = errors.New("应用未包含 FineWine 安装描述符，请使用包含运行环境的发行版")
 
@@ -146,7 +148,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 		if err != nil {
 			return Runtime{}, err
 		}
-		if descErr != nil || compareNatural(descriptor.ID, runtime.ID()) <= 0 {
+		if descErr != nil || !runtime.OlderThan(descriptor.ID) {
 			report("ready", 1, 1)
 			return runtime, cleanupReady(root, runtime, descriptor)
 		}
@@ -229,7 +231,7 @@ func Provision(ctx context.Context, options ProvisionOptions, progress func(Prov
 	if err := cleanupStages(root, active.Root); err != nil {
 		return Runtime{}, err
 	}
-	if active.ID() != "" && (descErr != nil || compareNatural(descriptor.ID, active.ID()) <= 0) {
+	if active.ID() != "" && (descErr != nil || !active.OlderThan(descriptor.ID)) {
 		report("ready", 1, 1)
 		return active, nil
 	}

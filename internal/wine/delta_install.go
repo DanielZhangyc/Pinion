@@ -14,6 +14,7 @@ import (
 )
 
 var errObjectNotFound = errors.New("HTTP 404")
+var ErrCorruptDownloadRemoved = errors.New("FineWine 安装包校验失败，已清理损坏的下载缓存，请点击“重新准备”重新下载。")
 
 func selectDelta(ctx context.Context, root string, active Runtime, target *ChannelTarget, marker string) (*ChannelDelta, error) {
 	if active.ID() == "" {
@@ -196,7 +197,7 @@ func (options ProvisionOptions) installPackage(ctx context.Context, root, archiv
 				return Runtime{}, errors.Join(err, removeErr)
 			}
 			if delta == nil {
-				return Runtime{}, errors.New("FineWine 安装包校验失败，已清理损坏的下载缓存，请点击“重新准备”重新下载。")
+				return Runtime{}, ErrCorruptDownloadRemoved
 			}
 		}
 		if delta != nil && (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
