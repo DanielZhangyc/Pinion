@@ -41,7 +41,7 @@ func TestMandatoryDeltaRestart(t *testing.T) {
 	}
 	var stable atomic.Value
 	var checks, fullGET, deltaGET atomic.Int32
-	packages := t.TempDir()
+	packages, newerPackages := t.TempDir(), t.TempDir()
 	deltaFile := filepath.Join(t.TempDir(), "delta.tar.gz")
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch {
@@ -53,6 +53,9 @@ func TestMandatoryDeltaRestart(t *testing.T) {
 		case req.URL.Path == "/pinion/runtimes/r3/"+wine.PackageArchiveName:
 			fullGET.Add(1)
 			http.ServeFile(w, req, filepath.Join(packages, wine.PackageArchiveName))
+		case req.URL.Path == "/pinion/runtimes/r4/"+wine.PackageArchiveName:
+			fullGET.Add(1)
+			http.ServeFile(w, req, filepath.Join(newerPackages, wine.PackageArchiveName))
 		case strings.HasPrefix(req.URL.Path, "/pinion/runtimes/r3/delta-from-r2-"):
 			deltaGET.Add(1)
 			if req.Header.Get("Range") == "" {
@@ -108,6 +111,7 @@ func TestMandatoryDeltaRestart(t *testing.T) {
 	base, light := t.TempDir(), t.TempDir()
 	_, from := build("r2", base)
 	d, to := build("r3", packages)
+	newer, _ := build("r4", newerPackages)
 	delta, err := wine.BuildDelta(ctx, from.Root, to.Root, d, deltaFile)
 	if err != nil || delta == nil {
 		t.Fatal(delta, err)
@@ -119,14 +123,17 @@ func TestMandatoryDeltaRestart(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(light, wine.PackageDescriptorName), descriptor, 0600); err != nil {
 		t.Fatal(err)
 	}
-	release := wine.ChannelRelease{
-		ID: d.ID, MinAppVersion: "0.4.0", MaxAppVersion: new(""),
-		Archive: d.Archive, Size: d.Size, SHA256: d.SHA256, UnpackedSize: d.UnpackedSize,
-		ManifestSHA256: d.ManifestSHA256, URL: d.URL, Deltas: []wine.ChannelDelta{*delta},
+	release := func(d wine.PackageDescriptor, deltas ...wine.ChannelDelta) wine.ChannelRelease {
+		return wine.ChannelRelease{
+			ID: d.ID, MinAppVersion: "0.4.0", MaxAppVersion: new(""),
+			Archive: d.Archive, Size: d.Size, SHA256: d.SHA256, UnpackedSize: d.UnpackedSize,
+			ManifestSHA256: d.ManifestSHA256, URL: d.URL, Deltas: deltas,
+		}
 	}
-	sign := func(sequence uint64, corrupt bool) []byte {
+	sign := func(sequence uint64, corrupt bool, extra ...wine.ChannelRelease) []byte {
 		t.Helper()
-		body, err := json.Marshal(wine.ChannelPayload{Schema: 1, Channel: "stable", Sequence: sequence, PublishedAt: "2026-12-17T12:00:00Z", Releases: []wine.ChannelRelease{release}})
+		releases := append(extra, release(d, *delta))
+		body, err := json.Marshal(wine.ChannelPayload{Schema: 1, Channel: "stable", Sequence: sequence, PublishedAt: "2026-12-17T12:00:00Z", Releases: releases})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,7 +147,10 @@ func TestMandatoryDeltaRestart(t *testing.T) {
 		}
 		return raw
 	}
-	for _, mode := range []string{"badSignature", "rollback", "resume", "fullMarker", "nearFull", "unrelated", "otherManifest", "empty", "first", "offline", "ready", "legacy"} {
+	for _, mode := range []string{
+		"badSignature", "rollback", "resume", "fullMarker", "nearFull", "unrelated", "otherManifest", "empty", "first", "offline", "ready", "legacy",
+		"pinnedBadSignature", "pinnedRollback", "pinnedFull", "latest",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			data := t.TempDir()
 			t.Setenv(paths.DataRootEnvironment, data)
@@ -169,11 +179,20 @@ func TestMandatoryDeltaRestart(t *testing.T) {
 				if info, err := os.Stat(part); err != nil || info.Size() != 7 {
 					t.Fatal(info, err)
 				}
+				switch mode {
+				case "pinnedBadSignature", "pinnedRollback", "pinnedFull", "latest":
+					// Refresh the watermark while the same window still owns the r3 transfer.
+					stable.Store(sign(3, false, release(newer)))
+					pinned := opts.RemoteTarget
+					if err := setup.mandatoryTarget(ctx, &opts); err != nil || opts.RemoteTarget != pinned || pinned.ID() != d.ID {
+						t.Fatal("changed pinned target after r4 was published", opts, err)
+					}
+				}
 			}
 			dir := light
 			var err error
 			switch mode {
-			case "fullMarker":
+			case "fullMarker", "pinnedFull":
 				err = os.WriteFile(filepath.Join(root, ".full-"+d.SHA256), nil, 0600)
 			case "nearFull":
 				full, readErr := os.ReadFile(filepath.Join(packages, d.Archive))
@@ -209,10 +228,15 @@ func TestMandatoryDeltaRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if mode == "rollback" {
+			switch mode {
+			case "rollback":
 				stable.Store(sign(1, false))
-			} else if mode != "resume" {
-				stable.Store(sign(3, true))
+			case "pinnedRollback":
+				stable.Store(sign(2, false))
+			case "resume", "latest":
+				// Keep serving the last accepted channel.
+			default:
+				stable.Store(sign(4, true))
 			}
 			checks.Store(0)
 			fullGET.Store(0)
@@ -226,8 +250,9 @@ func TestMandatoryDeltaRestart(t *testing.T) {
 			}
 			t.Logf("channel=%d full=%d delta=%d result=%s err=%v", checks.Load(), fullGET.Load(), deltaGET.Load(), rt.ID(), err)
 			switch mode {
-			case "badSignature", "rollback":
-				if opts.ChannelError == nil || !errors.Is(err, opts.ChannelError) || mode == "rollback" && !errors.Is(err, wine.ErrChannelRollback) {
+			case "badSignature", "rollback", "pinnedBadSignature", "pinnedRollback":
+				rollback := mode == "rollback" || mode == "pinnedRollback"
+				if opts.ChannelError == nil || !errors.Is(err, opts.ChannelError) || rollback && !errors.Is(err, wine.ErrChannelRollback) {
 					t.Fatalf("lost channel error %v, got %v", opts.ChannelError, err)
 				}
 				if checks.Load() != 1 || fullGET.Load() != 0 || deltaGET.Load() != 0 {
@@ -238,6 +263,11 @@ func TestMandatoryDeltaRestart(t *testing.T) {
 				}
 				if info, err := os.Stat(part); err != nil || info.Size() != 7 {
 					t.Fatal(info, err)
+				}
+				return
+			case "latest":
+				if err != nil || rt.ID() != newer.ID || checks.Load() != 1 || fullGET.Load() != 1 || deltaGET.Load() != 0 {
+					t.Fatal("fresh selection did not install the highest compatible release", rt, err)
 				}
 				return
 			case "resume":

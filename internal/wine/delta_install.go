@@ -30,12 +30,18 @@ func interruptedDelta(ctx context.Context, root string, active Runtime, baseline
 	if err != nil {
 		return false, err
 	}
-	target := p.selectTarget(version, baseline)
-	if target == nil {
-		return false, nil
+	// A refresh can add a newer release without moving the pinned transfer.
+	for _, release := range p.Releases {
+		target := release.eligibleTarget(version, baseline)
+		if target == nil {
+			continue
+		}
+		delta, err := selectDelta(ctx, root, active, target, true)
+		if err != nil || delta != nil {
+			return delta != nil, err
+		}
 	}
-	delta, err := selectDelta(ctx, root, active, target, true)
-	return delta != nil, err
+	return false, nil
 }
 
 func selectDelta(ctx context.Context, root string, active Runtime, target *ChannelTarget, resumeOnly bool) (*ChannelDelta, error) {

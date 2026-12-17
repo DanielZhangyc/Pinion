@@ -210,15 +210,20 @@ type ChannelTarget struct {
 
 func (t ChannelTarget) ID() string { return t.release.ID }
 
+func (r ChannelRelease) eligibleTarget(version string, baseline PackageDescriptor) *ChannelTarget {
+	cmp := compareNatural(r.ID, baseline.ID)
+	if cmp < 0 || cmp == 0 && r.Descriptor() != baseline || !r.compatible(version) {
+		return nil
+	}
+	return &ChannelTarget{release: r, version: version}
+}
+
 func (p ChannelPayload) selectTarget(version string, baseline PackageDescriptor) *ChannelTarget {
 	var target *ChannelTarget
 	for _, r := range p.Releases {
-		cmp := compareNatural(r.ID, baseline.ID)
-		if cmp < 0 || cmp == 0 && r.Descriptor() != baseline || !r.compatible(version) {
-			continue
-		}
-		if target == nil || compareNatural(r.ID, target.ID()) > 0 {
-			target = &ChannelTarget{release: r, version: version}
+		candidate := r.eligibleTarget(version, baseline)
+		if candidate != nil && (target == nil || compareNatural(candidate.ID(), target.ID()) > 0) {
+			target = candidate
 		}
 	}
 	return target
