@@ -100,6 +100,8 @@ type App struct {
 	downloadDirectory   string
 	directoryBusy       bool
 	directoryError      string
+	cacheCleanup        CacheCleanupState
+	onCleanCache        func()
 	downloads           map[string]DownloadState
 	gameUpdates         map[string]GameUpdateState
 	launches            map[string]LaunchState
@@ -1390,6 +1392,7 @@ func (a *App) settings(c *ui.Context) {
 	a.settingsGroup(c, "settings-group-general", "通用", func() {
 		a.accentSettings(c)
 		a.directorySettings(c)
+		a.cacheCleanupSettings(c)
 	})
 	a.settingsModuleSeparator(c, "settings-sep-1")
 	a.settingsGroup(c, "settings-group-runtime", "运行环境", func() {

@@ -28,6 +28,7 @@ func (a *App) SetDownloadDirectory(path string, busy bool, err error) {
 	if busy || path != a.downloadDirectory {
 		a.dismissUninstall(a.selectedGame())
 		if path != a.downloadDirectory {
+			a.cacheCleanup = CacheCleanupState{}
 			clear(a.uninstalls)
 			for game, state := range a.downloads {
 				if state.Stage == uninstallPending {
