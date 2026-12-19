@@ -67,7 +67,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err := startRuntimeSetup(window, screen, launchCtrl.probeAutomationRuntime); err != nil {
+		if err := startRuntimeSetup(window, screen, launchCtrl.probeAutomationRuntime, downloadCtrl.pauseMaintenance); err != nil {
 			log.Fatal(err)
 		}
 	})

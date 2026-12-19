@@ -20,9 +20,14 @@ func (r *runtimeSetup) repair() {
 	r.screen.SetRuntimeRepair(app.RuntimeRepairState{Stage: "repairing"})
 	ctx, cancel := context.WithTimeout(r.ctx, time.Minute)
 	r.cancel = cancel
+	released, resume := r.pauseMaintenance()
 	r.workers.Go(func() {
 		defer cancel()
-		result, err := repairRuntimeLaunchCache(ctx)
+		var result wine.CacheRepairResult
+		err := waitForCache(ctx, released)
+		if err == nil {
+			result, err = repairRuntimeLaunchCache(ctx)
+		}
 		state := app.RuntimeRepairState{Stage: "completed", Message: "启动缓存检查完成，未发现损坏。"}
 		if result.Repaired > 0 {
 			state.Message = fmt.Sprintf("已修复 %d 项启动缓存，请重新启动游戏。", result.Repaired)
@@ -38,6 +43,7 @@ func (r *runtimeSetup) repair() {
 			log.Printf("repaired %d launch cache bundles; backup: %s", result.Repaired, result.BackupPath)
 		}
 		r.update(func() {
+			defer resume()
 			r.cancel = nil
 			r.screen.SetRuntimeRepair(state)
 		})

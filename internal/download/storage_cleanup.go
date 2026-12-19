@@ -22,6 +22,29 @@ import (
 
 const legacyReceiptFile = ".pinion-verified-volumes.json"
 
+// Only the previous root gets this extra field in its version record.
+// It binds activation to the original record, manifest inode and game
+// directory. It grants no ownership of files or authority to remove packs.
+type previousInstallation struct {
+	Record
+	Activation string `json:"activation_sha256,omitempty"`
+}
+
+func activationDigest(root *os.Root, r Record) (string, error) {
+	identity, err := installationIdentity(root, r)
+	if err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(struct {
+		Record
+		Identity installationProof
+	}{r, identity})
+	if err != nil {
+		return "", err
+	}
+	return ownershipDigest(data), nil
+}
+
 // Evidence for one completed version, held only under the installation lock.
 type storageCandidate struct {
 	record    Record
@@ -111,7 +134,7 @@ func (m *Manager) MaintainCache(ctx context.Context, installed Record) (removed 
 		source, err := versionStorage(ctx, c, version)
 		if err != nil {
 			result = errors.Join(result, err)
-			if i == 0 {
+			if i == 0 && errors.Is(err, ErrStorageChanged) {
 				break
 			}
 			continue
@@ -128,26 +151,42 @@ func (m *Manager) MaintainCache(ctx context.Context, installed Record) (removed 
 	return removed, result
 }
 
+func checkVersionRecord(root *os.Root, record Record) error {
+	for _, name := range []string{"completed.json", path.Join(recordBase(record), "completed.json")} {
+		info, err := root.Lstat(name)
+		if err != nil || !singleRegular(info) || info.Size() > metadataLimit {
+			return errors.Join(ErrStorageChanged, err)
+		}
+	}
+	version, err := versionCompleted(root, recordBase(record), Plan{Game: record.Game, Version: record.Version, ManifestMD5: record.ManifestMD5})
+	if err != nil {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	if version == nil || !reflect.DeepEqual(*version, record) {
+		return ErrStorageChanged
+	}
+	return nil
+}
+
 // Historical versions need independent proof of activation before use here.
 func versionStorage(ctx context.Context, c *storageChannel, record Record) (*storageCandidate, error) {
 	root := c.root
 	base := recordBase(record)
-	version, err := versionCompleted(root, base, Plan{Game: c.game, Version: record.Version, ManifestMD5: record.ManifestMD5})
-	if err != nil {
-		return nil, err
-	}
-	if version == nil || !reflect.DeepEqual(*version, record) {
+	if record.Game != c.game {
 		return nil, ErrStorageChanged
+	}
+	if err := checkVersionRecord(root, record); err != nil {
+		return nil, err
 	}
 	s := &storageCandidate{record: record, parent: c.parent, files: map[string]verifiedVolume{}, cacheBase: base, volumes: map[string]*verifiedVolume{}}
 	for _, name := range []string{".", ".lock", ".gryph-download.json", "completed.json", "versions", base, path.Join(base, "completed.json"), path.Join(base, "manifest.md5"), path.Join(base, "game")} {
 		if err := s.remember(root, name); err != nil {
-			return nil, err
+			return nil, errors.Join(ErrStorageChanged, err)
 		}
 	}
 	lock, err := c.lock.Stat()
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(ErrStorageChanged, err)
 	}
 	if identifyVolume(lock, "") != s.files[".lock"] {
 		return nil, ErrStorageChanged

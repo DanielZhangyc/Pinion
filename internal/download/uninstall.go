@@ -238,6 +238,21 @@ func (p *uninstallPlan) collect(ctx context.Context, c *storageChannel, active R
 		return errors.Join(ErrUninstallUnsafe, err)
 	}
 	return visitActivated(ctx, c, active, func(old Record, files installedFiles) error {
+		if files == nil {
+			// An interrupted first maintenance pass left evidence of
+			// activation only. Require the original archive proof as well.
+			if err := recoverUninstallProof(ctx, c, old); err != nil {
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrStorageChanged) || errors.Is(err, ErrUninstallUnsafe) {
+					return nil
+				}
+				return err
+			}
+			var err error
+			files, err = loadOwnership(root, old)
+			if err != nil {
+				return err
+			}
+		}
 		return p.addVersion(ctx, root, old, files)
 	})
 }
@@ -275,20 +290,26 @@ func visitActivated(ctx context.Context, c *storageChannel, active Record, visit
 		if err != nil {
 			return err
 		}
-		var old Record
-		if json.Unmarshal(data, &old) != nil || old.Game != c.game || old.Version != version || recordBase(old) != base {
+		var old previousInstallation
+		if json.Unmarshal(data, &old) != nil || old.Game != c.game || old.Version != version || recordBase(old.Record) != base {
 			continue
 		}
-		// A version commit can survive a failed root switch. Without a
-		// published proof it is recovery material, even if older than active.
-		files, err := loadOwnership(root, old)
+		// A version commit can survive a failed root switch. Only a
+		// published proof or a prior root binding establishes activation.
+		files, err := loadOwnership(root, old.Record)
+		if errors.Is(err, os.ErrNotExist) && old.Activation != "" {
+			digest, checkErr := activationDigest(root, old.Record)
+			if checkErr == nil && digest == old.Activation {
+				err = nil
+			}
+		}
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrStorageChanged) {
 				continue
 			}
 			return err
 		}
-		if err := visit(old, files); err != nil {
+		if err := visit(old.Record, files); err != nil {
 			return err
 		}
 	}

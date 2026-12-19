@@ -34,7 +34,7 @@ func (d *downloads) idle() {
 
 // One worker at a time, with all scheduling decisions on the UI thread.
 func (d *downloads) maintainCaches(now time.Time) {
-	if d.maintenance != nil || d.choosing || d.directory == "" || d.ctx.Err() != nil {
+	if d.cachePaused || d.maintenance != nil || d.choosing || d.directory == "" || d.ctx.Err() != nil {
 		return
 	}
 	for _, channel := range launchGames {
@@ -83,7 +83,18 @@ func (d *downloads) runMaintenance(ctx context.Context, work *cacheWork, now tim
 	})
 }
 
-// Called on the UI thread. A directory change cancels any channel.
+// Runtime actions take all three launch locks. Keep other channels from
+// starting between cancellation and acquisition. Both calls run on the UI
+// thread, and runtimeSetup already serializes these actions.
+func (d *downloads) pauseMaintenance() (<-chan struct{}, func()) {
+	d.cachePaused = true
+	return d.yieldCache(""), func() {
+		d.cachePaused = false
+		d.maintainCaches(time.Now())
+	}
+}
+
+// Called on the UI thread. An empty game cancels any channel.
 func (d *downloads) yieldCache(game string) <-chan struct{} {
 	if work := d.maintenance; work != nil && (game == "" || work.game == game) {
 		work.job.cache.next = time.Now().Add(time.Minute)

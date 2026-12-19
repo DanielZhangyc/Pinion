@@ -24,22 +24,23 @@ import (
 
 // Mutable setup state belongs to the UI thread. Workers publish via Update.
 type runtimeSetup struct {
-	window          *mygo.Window
-	screen          *app.App
-	ctx             context.Context
-	resources       string
-	onReady         func()
-	cancel          context.CancelFunc
-	state           app.RuntimeState
-	version         string
-	dev             bool
-	installed       wine.Runtime
-	remote          app.RuntimeUpdateState
-	target          *wine.ChannelTarget
-	paused          pausedDownload
-	damage          *wine.RuntimeDamageError
-	checkGeneration uint64
-	workers         sync.WaitGroup
+	window           *mygo.Window
+	screen           *app.App
+	ctx              context.Context
+	resources        string
+	onReady          func()
+	pauseMaintenance func() (<-chan struct{}, func())
+	cancel           context.CancelFunc
+	state            app.RuntimeState
+	version          string
+	dev              bool
+	installed        wine.Runtime
+	remote           app.RuntimeUpdateState
+	target           *wine.ChannelTarget
+	paused           pausedDownload
+	damage           *wine.RuntimeDamageError
+	checkGeneration  uint64
+	workers          sync.WaitGroup
 }
 
 type pausedDownload struct {
@@ -49,13 +50,13 @@ type pausedDownload struct {
 
 var errRosettaUnavailable = errors.New("Rosetta 尚不可用")
 
-func startRuntimeSetup(window *mygo.Window, screen *app.App, onReady func()) error {
+func startRuntimeSetup(window *mygo.Window, screen *app.App, onReady func(), pauseMaintenance func() (<-chan struct{}, func())) error {
 	resources, err := mygo.App.Path(mygo.PathResources)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(wine.WithAppVersion(context.Background(), mygo.App.Version()))
-	r := &runtimeSetup{window: window, screen: screen, ctx: ctx, resources: resources, onReady: onReady}
+	r := &runtimeSetup{window: window, screen: screen, ctx: ctx, resources: resources, onReady: onReady, pauseMaintenance: pauseMaintenance}
 	r.version = mygo.App.Version()
 	r.dev = mygo.IsDev() || r.version == ""
 	var drained atomic.Bool
@@ -337,6 +338,7 @@ func (r *runtimeSetup) run(optional bool, prior *wine.RuntimeDamageError) {
 		stage = "resetting"
 	}
 	r.show(optional, app.RuntimeState{Stage: stage})
+	released, resume := r.pauseMaintenance()
 	opts := wine.ProvisionOptions{LockIdleGames: lockIdleGames, ResourcesDir: filepath.Join(r.resources, "runtime"), RemoteTarget: r.target}
 	r.workers.Go(func() {
 		defer cancel()
@@ -356,10 +358,10 @@ func (r *runtimeSetup) run(optional bool, prior *wine.RuntimeDamageError) {
 				}
 			})
 		}
-		var err error
-		if prior != nil {
+		err := waitForCache(ctx, released)
+		if err == nil && prior != nil {
 			installed, err = wine.ResetAndProvision(ctx, opts, prior, report)
-		} else {
+		} else if err == nil {
 			if !optional {
 				err = checkTranslation(ctx)
 				if err == nil {
@@ -374,6 +376,7 @@ func (r *runtimeSetup) run(optional bool, prior *wine.RuntimeDamageError) {
 			log.Printf("prepare runtime: %v", err)
 		}
 		r.update(func() {
+			defer resume()
 			r.target = opts.RemoteTarget
 			r.finish(optional, prior, installed, progress, err)
 		})

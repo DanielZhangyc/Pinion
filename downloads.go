@@ -94,6 +94,7 @@ type downloads struct {
 	nextToken      uint64
 	jobs           map[string]*downloadJob
 	maintenance    *cacheWork
+	cachePaused    bool
 	activeGraphics *settings.EndfieldGraphics
 	graphicsLoaded bool
 	// saving serializes downloads-side preference writes so latest-selection guards stay ordered.

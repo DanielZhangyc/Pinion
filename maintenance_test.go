@@ -16,6 +16,7 @@ import (
 	"pinion/internal/download"
 	"pinion/internal/launch"
 	"pinion/internal/settings"
+	"pinion/internal/wine"
 
 	"github.com/egoist/mygo"
 )
@@ -50,6 +51,18 @@ func TestMaintenance(t *testing.T) {
 				default:
 					v.foregroundPriority(t, tc.action)
 				}
+			})
+		}
+	})
+}
+
+func TestCacheForeground(t *testing.T) {
+	runControllerTest(t, func(t *testing.T, window *mygo.Window, art *app.Artwork) {
+		for scenario, action := range map[string]string{"light-small": "repair", "dark-small": "reset", "switch": "resolve"} {
+			t.Run(action, func(t *testing.T) {
+				v := newStorageView(t, window, art, scenario, 860, 560, false)
+				v.d.choosing = false
+				v.foregroundPriority(t, action)
 			})
 		}
 	})
@@ -229,6 +242,67 @@ func (v *storageView) foregroundPriority(t *testing.T, action string) {
 	}
 	var l *launches
 	switch action {
+	case "repair", "reset":
+		// A second, independent channel lock prevents either operation from
+		// ever reaching the runtime, including on a failing implementation.
+		external, err := launch.LockForUpdate(download.ArknightsBilibili, dir)
+		storageOK(t, err)
+		defer external.Close()
+		r := &runtimeSetup{window: d.window, screen: d.screen, ctx: parent, pauseMaintenance: d.pauseMaintenance}
+		mygo.RunOnMain(func() {
+			r.publish(app.RuntimeState{Stage: "ready"})
+			if action == "repair" {
+				r.repair()
+			} else {
+				r.damage = &wine.RuntimeDamageError{TargetID: "r4"}
+				r.reset()
+			}
+			if r.cancel == nil || d.screen.RuntimeReady() || !d.cachePaused {
+				t.Error("runtime operation not accepted")
+			}
+		})
+		if ctx.Err() == nil {
+			r.workers.Wait()
+			t.Fatal("runtime action left maintenance holding the launch lock")
+		}
+		resume()
+		r.workers.Wait()
+		v.awaitController(t, func() bool { return d.maintenance == nil && r.cancel == nil })
+		if d.cachePaused {
+			t.Fatal("maintenance did not resume")
+		}
+		if action == "reset" && r.remote.Error != resetBlocked {
+			t.Fatal("external lock bypassed", r.remote)
+		}
+		if _, err := launch.LockForUpdate(download.ArknightsBilibili, dir); !errors.Is(err, launch.ErrAlreadyRunning) {
+			t.Fatal("external lock lost", err)
+		}
+		storageOK(t, external.Close())
+		release, err := lockIdleGames(parent)
+		storageOK(t, err)
+		storageOK(t, release())
+		storageOK(t, syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+		_, err = os.Stat(cachePack(dir, download.Arknights))
+		storageOK(t, err)
+		return
+	case "resolve":
+		// Observe the actual worker wait independently of the action's
+		// cancellation. No request can pass this invalid marker.
+		marker := filepath.Join(dir, game, ".gryph-download.json")
+		storageOK(t, os.WriteFile(marker, []byte("invalid"), 0600))
+		child, stop := context.WithCancel(parent)
+		defer stop()
+		wait := &launchWait{Context: child, waiting: make(chan struct{})}
+		job.cancel = stop
+		job.state.Stage, job.state.Updating = "checking", true
+		go d.run(wait, stop, game, dir, job.token, true, true, false, job.offer, d.yieldCache(game))
+		select {
+		case <-wait.waiting:
+		case <-child.Done():
+			t.Fatal("resolution ran before maintenance released the locks")
+		case <-time.After(10 * time.Second):
+			t.Fatal("resolution never reached the lock wait")
+		}
 	case "normal", "automation":
 		name := filepath.Join(t.TempDir(), "settings.json")
 		storageOK(t, os.WriteFile(name, []byte(`{"schema_version":99}`), 0600))
@@ -314,7 +388,7 @@ func (v *storageView) foregroundPriority(t *testing.T, action string) {
 	if action == "switch" && (d.directory == dir || d.jobs[game] == job || d.jobs[game].cache.done) {
 		t.Fatal("stale maintenance after directory change")
 	}
-	if action == "update" && !strings.Contains(job.state.Error, "ownership marker mismatch") {
+	if (action == "update" || action == "resolve") && !strings.Contains(job.state.Error, "ownership marker mismatch") {
 		t.Fatal(job.state)
 	}
 	if action == "pause" && job.state.Stage != "paused" {

@@ -636,11 +636,24 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 	if err == nil {
 		// Remember that this directory was completed before moving the current
 		// pointer. A future publisher rollback must not repair it in place.
-		data, err := json.MarshalIndent(installed, "", "  ")
+		previous := previousInstallation{Record: installed}
+		base := recordBase(installed)
+		proof, proofErr := gr.Lstat(path.Join(base, ownershipFile))
+		if installed.Receipt == nil || installed.Receipt.Ownership == "" || proofErr != nil || !singleRegular(proof) {
+			// The foreground update may have interrupted the first archive
+			// check. Record activation only, without reading packs here.
+			if checkVersionRecord(gr, installed) == nil {
+				previous.Activation, err = activationDigest(gr, installed)
+				if err != nil {
+					return record, err
+				}
+			}
+		}
+		data, err := json.MarshalIndent(previous, "", "  ")
 		if err != nil {
 			return record, err
 		}
-		if err := atomicWrite(gr, path.Join(recordBase(installed), "completed.json"), data); err != nil {
+		if err := atomicWrite(gr, path.Join(base, "completed.json"), data); err != nil {
 			return record, err
 		}
 	}
