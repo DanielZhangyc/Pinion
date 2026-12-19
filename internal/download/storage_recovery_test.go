@@ -4,11 +4,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -140,6 +142,106 @@ func TestStorageSameVersionSwitch(t *testing.T) {
 		} else if s.Channels[Arknights].Volumes != 0 {
 			t.Fatal(s.Channels)
 		}
+	}
+}
+
+func TestStorageLegacyPatchSameVersionSwitch(t *testing.T) {
+	for _, kind := range []string{"original", "identical-replacement"} {
+		t.Run(kind, func(t *testing.T) {
+			m := storageManager(t)
+			root, base, cache := retainedPatch(t, m, false)
+			// Both the patch and its original base predate installation proofs.
+			for _, dir := range []string{"versions/1.0", base} {
+				requireOK(t, root.Remove(path.Join(dir, ownershipFile)))
+				entries, err := readStorageDir(root, dir)
+				requireOK(t, err)
+				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), ".pinion-") {
+						t.Fatalf("unexpected legacy evidence: %s/%s", dir, entry.Name())
+					}
+				}
+			}
+			const previous = "versions/1.0/completed.json"
+			raw, err := root.ReadFile(previous)
+			requireOK(t, err)
+			var old Record
+			requireOK(t, json.Unmarshal(raw, &old))
+			old.InstalledNS, old.Receipt = 0, nil
+			raw, err = json.Marshal(old)
+			requireOK(t, err)
+			requireOK(t, atomicWrite(root, previous, raw))
+			current, err := m.LoadRecord(Endfield)
+			requireOK(t, err)
+			current.InstalledNS = 0
+			legacyRecords(t, root, current)
+			original, err := m.LoadRecord(Endfield)
+			requireOK(t, err)
+			raw, err = root.ReadFile("completed.json")
+			requireOK(t, err)
+			requireBytes(t, root, path.Join(base, "completed.json"), string(raw))
+			// splitPlan writes its packs. Resolve the same target in a separate
+			// root so switching back never recreates A's cache.
+			scratch := installationRoot(t, storageManager(t), Endfield)
+			a, _ := splitPlan(t, scratch, Endfield, original.Version, &patchPlan{}, false)
+			if original.InstalledNS != 0 || original.Receipt != nil || original.ManifestMD5 != a.ManifestMD5 || patchCacheBase(base, a.patch) != cache {
+				t.Fatal("expected the original legacy patch")
+			}
+			b, other := localPlan(t, root, Endfield, "2.1")
+			b.Version = a.Version
+			qualified, err := prepareVersion(root, b)
+			requireOK(t, err)
+			requireOK(t, root.Rename(path.Join(other, "cache"), path.Join(qualified, "cache")))
+			active, err := m.Install(t.Context(), b, nil)
+			requireOK(t, err)
+			if active.ManifestMD5 == original.ManifestMD5 || active.Version != original.Version {
+				t.Fatal("expected a different manifest of the same version")
+			}
+			first, second := packName(cache, 0), packName(cache, 1)
+			data, err := root.ReadFile(first)
+			requireOK(t, err)
+			tail, err := root.ReadFile(second)
+			requireOK(t, err)
+			if kind == "identical-replacement" {
+				requireOK(t, root.WriteFile("incoming", data, 0600))
+				requireOK(t, root.Rename("incoming", first))
+			}
+			before, err := root.Lstat(first)
+			requireOK(t, err)
+			restored, err := New(m.root).Install(t.Context(), a, nil)
+			requireOK(t, err)
+			if restored.ManifestMD5 != original.ManifestMD5 || restored.Directory != original.Directory {
+				t.Fatal("did not switch back to A")
+			}
+			reopened, err := root.Lstat(first)
+			requireOK(t, err)
+			if !os.SameFile(before, reopened) {
+				t.Fatal("switching back replaced the cached volume")
+			}
+			requireBytes(t, root, first, string(data))
+			for attempt := range 2 {
+				s := scanTestStorage(t, New(m.root))
+				result := s.CleanChannel(t.Context(), Endfield)
+				t.Logf("pass %d: offered=%d cleanup=%+v", attempt, s.Channels[Endfield].Volumes, result)
+				if kind == "original" {
+					if attempt == 0 && (result.Err != nil || result.Removed != 2) {
+						t.Fatal(result)
+					}
+					requireGone(t, root, first)
+					requireGone(t, root, second)
+					continue
+				}
+				if result.Removed != 0 || s.Channels[Endfield].Volumes != 0 {
+					t.Errorf("offered or removed a replaced patch group: %+v", result)
+				}
+				requireBytes(t, root, first, string(data))
+				requireBytes(t, root, second, string(tail))
+				after, err := root.Lstat(first)
+				requireOK(t, err)
+				if !os.SameFile(before, after) {
+					t.Fatal("replacement identity changed")
+				}
+			}
+		})
 	}
 }
 
