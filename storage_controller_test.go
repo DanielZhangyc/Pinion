@@ -126,6 +126,8 @@ func testStorageController(t *testing.T, window *mygo.Window, art *app.Artwork) 
 		t.Run(tc.name, func(t *testing.T) {
 			v := newStorageView(t, window, art, tc.name, tc.w, tc.h, tc.dark)
 			v.settingsAfterCleanupFailure(t)
+			v = newStorageView(t, window, art, tc.name, tc.w, tc.h, tc.dark)
+			v.uninstallChannels(t)
 		})
 	}
 	t.Run("locks", func(t *testing.T) {
@@ -270,17 +272,91 @@ func (v *storageView) settingsAfterCleanupFailure(t *testing.T) {
 	}
 }
 
+func (v *storageView) uninstallChannels(t *testing.T) {
+	d := v.d
+	d.choosing = false
+	d.screen.SetDownloadDirectory(d.directory, false, nil)
+	d.screen.OnDownload(d.act)
+	d.screen.OnUninstall(d.prepareUninstall)
+	v.Frame()
+	for _, game := range []download.GameID{download.Endfield, download.Arknights, download.ArknightsBilibili} {
+		exe := "Arknights.exe"
+		switch game {
+		case download.Endfield:
+			exe = "Endfield.exe"
+		case download.Arknights:
+			v.click(t, "明日方舟")
+		case download.ArknightsBilibili:
+			v.click(t, "B 服")
+		}
+		id := string(game)
+		if d.screen.SelectedGame() != id {
+			t.Fatal("wrong channel", d.screen.SelectedGame())
+		}
+		program := filepath.Join(d.jobs[id].installed.Directory, exe)
+		v.uninstallMenu(t)
+		v.finalShot(t, id+"-menu")
+		v.click(t, "卸载游戏")
+		v.finalShot(t, id+"-confirm")
+		v.click(t, "取消")
+		if !d.screen.GameLaunchable(id) {
+			t.Fatal("cancel disabled launch", game)
+		}
+		if game == download.Endfield {
+			lock, err := os.Open(filepath.Join(d.directory, id, ".lock"))
+			storageOK(t, err)
+			defer lock.Close()
+			storageOK(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+			v.uninstallMenu(t)
+			v.click(t, "卸载游戏")
+			v.click(t, "确认卸载")
+			v.awaitController(t, func() bool { return v.HasText("游戏运行中或正在下载更新，暂不可卸载") })
+			v.finalShot(t, id+"-busy")
+			storageOK(t, lock.Close())
+			v.click(t, "取消")
+		}
+		v.uninstallMenu(t)
+		v.click(t, "卸载游戏")
+		v.click(t, "确认卸载")
+		v.awaitController(t, func() bool { return v.HasText("下载游戏") })
+		v.visible(t, "下载游戏")
+		v.finalShot(t, id+"-removed")
+		if _, err := download.New(d.directory).LoadRecord(game); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("channel record survived", game, err)
+		}
+		for _, name := range []string{program, cachePack(d.directory, game)} {
+			if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(name, err)
+			}
+		}
+	}
+}
+
+func (v *storageView) finalShot(t *testing.T, state string) {
+	t.Helper()
+	if os.Getenv("PINION_FINAL_SHOTS") == "1" {
+		v.writeShot(t, filepath.Join("final", v.name), state)
+	}
+}
+
 func (v *storageView) settingsShot(t *testing.T) {
 	t.Helper()
-	if os.Getenv("PINION_SETTINGS_SHOTS") != "1" {
-		return
+	v.finalShot(t, "settings")
+	if os.Getenv("PINION_SETTINGS_SHOTS") == "1" {
+		v.writeShot(t, "settings-4", v.name)
 	}
-	if r, ok := v.Find(v.d.directory); v.d.directory != "" && ok && r.W > 0 && r.H > 0 && r.Y+r.H > 0 && r.Y < float32(v.h) {
-		t.Fatalf("private path visible: %v", r)
+}
+
+func (v *storageView) writeShot(t *testing.T, group, state string) {
+	t.Helper()
+	if v.d != nil && v.d.directory != "" {
+		if r, ok := v.Find(v.d.directory); ok && r.W > 0 && r.H > 0 && r.Y+r.H > 0 && r.Y < float32(v.h) {
+			t.Fatalf("private path visible: %v", r)
+		}
 	}
-	dir := filepath.Join(".local", "uninstall-review", "settings-4")
+	dir := filepath.Join(".local", "uninstall-review", group)
 	storageOK(t, os.MkdirAll(dir, 0700))
-	f, err := os.OpenFile(filepath.Join(dir, v.name+".png"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := os.OpenFile(filepath.Join(dir, state+".png"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	storageOK(t, err)
 	storageOK(t, errors.Join(png.Encode(f, v.Image()), f.Close()))
 }

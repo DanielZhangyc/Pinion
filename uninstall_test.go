@@ -1,8 +1,6 @@
 package main
 
 import (
-	"errors"
-	"image/png"
 	"os"
 	"path/filepath"
 	"slices"
@@ -46,11 +44,7 @@ func (v *storageView) uninstallShot(t *testing.T, state string) {
 	if os.Getenv("PINION_UNINSTALL_SHOTS") != "1" {
 		return
 	}
-	out := filepath.Join(".local", "uninstall-review", "revision-1", v.name)
-	storageOK(t, os.MkdirAll(out, 0700))
-	f, err := os.OpenFile(filepath.Join(out, state+".png"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	storageOK(t, err)
-	storageOK(t, errors.Join(png.Encode(f, v.Image()), f.Close()))
+	v.writeShot(t, filepath.Join("revision-1", v.name), state)
 }
 
 func TestUninstallPartialFailure(t *testing.T) {

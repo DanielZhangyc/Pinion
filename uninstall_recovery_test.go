@@ -94,10 +94,15 @@ func TestUninstallControllerRecovery(t *testing.T) {
 		const game = "endfield"
 		manager := download.New(dir)
 		others := map[download.GameID]download.Record{}
+		retained := make(map[string][]byte)
 		for _, id := range []download.GameID{download.Arknights, download.ArknightsBilibili} {
 			other, err := manager.LoadRecord(id)
 			storageOK(t, err)
 			others[id] = other
+			for _, name := range []string{filepath.Join(other.Directory, "Arknights.exe"), cachePack(dir, id)} {
+				retained[name], err = os.ReadFile(name)
+				storageOK(t, err)
+			}
 		}
 		record, err := manager.LoadRecord(download.Endfield)
 		storageOK(t, err)
@@ -198,6 +203,13 @@ func TestUninstallControllerRecovery(t *testing.T) {
 		}
 		checkRetained := func() {
 			t.Helper()
+			for name, original := range retained {
+				data, err := os.ReadFile(name)
+				storageOK(t, err)
+				if !slices.Equal(data, original) {
+					t.Fatalf("other channel file changed: %s", name)
+				}
+			}
 			for id, original := range others {
 				current, err := manager.LoadRecord(id)
 				storageOK(t, err)

@@ -136,7 +136,7 @@ func TestUninstallStateTransitions(t *testing.T) {
 			d := &downloads{window: window, screen: screen, ctx: t.Context(), choosing: true, jobs: make(map[string]*downloadJob)}
 			screen.OnUninstall(d.prepareUninstall)
 			const game = "endfield"
-			mode := app.LaunchModeState{Mode: "normal", Resolution: "1280x720"}
+			mode := app.LaunchModeState{Mode: "normal", Resolution: "1920x1080"}
 			screen.SetLaunchMode(game, mode)
 			screen.SetLaunch(game, app.LaunchState{Stage: "failed", Error: "previous", LogPath: filepath.Join(dir, "previous.log")})
 			v := &storageView{d: d, w: 860, h: 560}

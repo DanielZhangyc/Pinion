@@ -54,6 +54,31 @@ func TestCacheHistory(t *testing.T) {
 	requireOK(t, err)
 }
 
+func TestCacheHistoryLostProof(t *testing.T) {
+	m := storageManager(t)
+	root, first := retainedInstall(t, m, Arknights, false)
+	old, err := m.LoadRecord(Arknights)
+	requireOK(t, err)
+	next, active := localPlan(t, root, Arknights, "2.0")
+	release := protectPack(t, root, packName(active, 0))
+	_, err = m.Install(t.Context(), next, nil)
+	release()
+	requireOK(t, err)
+	// Switching with intact ownership leaves no fallback activation digest.
+	// A volume receipt alone must not authorize collection after proof loss.
+	requireOK(t, root.Remove(path.Join(first, ownershipFile)))
+	result := maintain(t, New(m.root), Arknights)
+	requireOK(t, result.Err)
+	if result.Removed != 1 {
+		t.Fatal(result)
+	}
+	requireGone(t, root, packName(active, 0))
+	for i := range 2 {
+		pack := old.Receipt.Volumes[i]
+		requireOK(t, verifyFile(t.Context(), root, packName(first, i), pack.Size, pack.MD5))
+	}
+}
+
 func TestCacheBlockedCurrent(t *testing.T) {
 	for _, phase := range []string{"remove", "read"} {
 		t.Run(phase, func(t *testing.T) { testCacheBlockedCurrent(t, phase) })
