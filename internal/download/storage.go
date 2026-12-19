@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -66,7 +67,8 @@ func (seen allocationSet) bytes(info os.FileInfo) int64 {
 
 // ScanStorage only reads known Pinion roots. Cancellation invalidates the
 // snapshot. Other errors are scoped so unaffected channels remain usable.
-func ScanStorage(ctx context.Context, directory string, layout paths.Layout) (*StorageSnapshot, error) {
+// Skip busy channels before locking so a pending install can take its lock.
+func ScanStorage(ctx context.Context, directory string, layout paths.Layout, busy ...GameID) (*StorageSnapshot, error) {
 	s := &StorageSnapshot{directory: directory, Channels: map[GameID]ChannelStorage{}, candidates: map[GameID]*storageCandidate{}}
 	seen := allocationSet{}
 	for _, game := range []GameID{Arknights, ArknightsBilibili, Endfield} {
@@ -74,7 +76,9 @@ func ScanStorage(ctx context.Context, directory string, layout paths.Layout) (*S
 			return nil, err
 		}
 		var usage ChannelStorage
-		if directory != "" {
+		if slices.Contains(busy, game) {
+			usage.Err = ErrStorageBusy
+		} else if directory != "" {
 			c, err := openStorageChannel(directory, game, false)
 			if c != nil {
 				var candidate *storageCandidate

@@ -175,6 +175,38 @@ func TestStorageRootCommitRetry(t *testing.T) {
 	}
 }
 
+func TestStorageBusyBeforeInstallLock(t *testing.T) {
+	m := storageManager(t)
+	retainedInstall(t, m, Arknights, true)
+	retainedInstall(t, m, ArknightsBilibili, false)
+	layout := paths.Layout{Data: m.root}
+	requireOK(t, os.WriteFile(path.Join(m.root, "settings.json"), []byte("{}"), 0600))
+
+	// Plan resolution is active, but Install has not taken its exclusive lock.
+	s, err := ScanStorage(t.Context(), m.root, layout, Arknights, Endfield)
+	requireOK(t, err)
+	for _, game := range []GameID{Arknights, Endfield} {
+		u := s.Channels[game]
+		if !s.Partial || !errors.Is(u.Err, ErrStorageBusy) || u.Volumes != 0 || s.candidates[game] != nil {
+			t.Fatalf("active %s scanned: %+v", game, u)
+		}
+	}
+	other := s.Channels[ArknightsBilibili]
+	if other.Err != nil || other.Volumes != 2 || s.AppBytes == 0 || s.TotalBytes != s.AppBytes+other.GameBytes+other.CompletedBytes+other.OtherBytes {
+		t.Fatalf("unaffected storage: %+v", s)
+	}
+	next, err := ScanStorage(t.Context(), m.root, layout, ArknightsBilibili)
+	requireOK(t, err)
+	if next.Channels[Arknights].Volumes != 2 || !errors.Is(next.Channels[ArknightsBilibili].Err, ErrStorageBusy) {
+		t.Fatal(next.Channels)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if snapshot, err := ScanStorage(ctx, m.root, layout, Arknights, ArknightsBilibili, Endfield); snapshot != nil || !errors.Is(err, context.Canceled) {
+		t.Fatal(snapshot, err)
+	}
+}
+
 func TestStorageOccupied(t *testing.T) {
 	m := storageManager(t)
 	root, _ := retainedInstall(t, m, Arknights, true)
