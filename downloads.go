@@ -36,6 +36,14 @@ type downloadJob struct {
 	uninstallPending bool
 }
 
+// A refreshed binding can have a new version-record inode even though the
+// active installation is unchanged. CleanupWarning is not serialized.
+func (job *downloadJob) sameInstallation(current download.Record) bool {
+	old := job.installed
+	return current.Game == old.Game && current.Directory == old.Directory && current.Version == old.Version &&
+		current.ManifestMD5 == old.ManifestMD5 && current.InstalledNS == old.InstalledNS && current.CompletedAt.Equal(old.CompletedAt)
+}
+
 // Signed URLs may refresh while the download choice and its cost stay fixed.
 type downloadOffer struct {
 	version, manifest  string
@@ -661,6 +669,9 @@ func (d *downloads) finish(game string, token uint64, err error, record download
 		}
 		job.cancel = nil
 		if err != nil && job.state.Updating && record.Version != "" {
+			if job.sameInstallation(record) {
+				record.CleanupWarning = job.installed.CleanupWarning
+			}
 			job.installed = record
 		}
 		job.state.BytesPerSecond = 0

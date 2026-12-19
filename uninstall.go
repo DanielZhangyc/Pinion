@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"time"
 
 	"pinion/internal/app"
 	"pinion/internal/download"
@@ -35,6 +36,7 @@ func (d *downloads) prepareUninstall(game string) func() {
 		if job.checkCancel != nil {
 			job.checkCancel()
 			job.checkCancel = nil
+			job.checkedAt = time.Time{}
 			if job.update.Stage == "checking" {
 				job.update = app.GameUpdateState{}
 				d.screen.SetGameUpdate(game, job.update)
@@ -86,14 +88,17 @@ func (d *downloads) uninstall(ctx context.Context, cancel context.CancelFunc, di
 			return
 		}
 		job.uninstallCancel = nil
+		if err == nil {
+			d.screen.ClearLaunchFailure(game)
+		}
 		if state == app.UninstallBusy {
 			d.screen.SetDownload(game, job.state)
 			if job.uninstallPending {
 				d.screen.SetUninstallState(game, app.UninstallPartialFailed)
 			}
-		} else if readErr == nil && job.state.Updating && current.Version == confirmed.Version &&
-			current.ManifestMD5 == confirmed.ManifestMD5 && current.CompletedAt.Equal(confirmed.CompletedAt) {
-			// A rejected uninstall must not discard a paused update's offer.
+		} else if readErr == nil && !job.uninstallPending && job.sameInstallation(current) {
+			// A rejected uninstall must not discard the update offer or progress.
+			current.CleanupWarning = job.installed.CleanupWarning
 			job.installed = current
 			d.screen.SetDownload(game, job.state)
 		} else {

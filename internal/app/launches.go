@@ -406,6 +406,21 @@ func (a *App) SetLaunch(game string, state LaunchState) {
 	a.launches[game] = state
 }
 
+func (a *App) OnLaunchFailureCleared(fn func(string, LaunchState)) {
+	a.onLaunchReset = fn
+}
+
+func (a *App) ClearLaunchFailure(game string) {
+	state := a.launches[game]
+	if state.Stage == "failed" {
+		state.Stage, state.Error = "", ""
+		a.launches[game] = state
+		if a.onLaunchReset != nil {
+			a.onLaunchReset(game, state)
+		}
+	}
+}
+
 func (a *App) SetLaunchMode(game string, state LaunchModeState) {
 	if state.Mode == "" {
 		state.Mode = "normal"

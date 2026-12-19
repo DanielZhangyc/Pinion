@@ -106,6 +106,7 @@ type App struct {
 	launchModes         map[string]LaunchModeState
 	automationRuntime   AutomationRuntimeState
 	onLaunch            func(string)
+	onLaunchReset       func(string, LaunchState)
 	onLaunchModeChange  func(string, string, string)
 	onOpenLaunchLog     func(string)
 	onChooseDirectory   func()

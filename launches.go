@@ -110,6 +110,9 @@ func startLaunches(window *mygo.Window, screen *app.App, store *settings.Store, 
 	}
 	window.OnClosed(cancel)
 	screen.OnLaunch(l.start)
+	screen.OnLaunchFailureCleared(func(game string, state app.LaunchState) {
+		l.games[game].state = state
+	})
 	screen.OnLaunchModeChange(l.setMode)
 	screen.OnOpenLaunchLog(l.openLog)
 	window.OnFocus(l.probeAutomationRuntime)
