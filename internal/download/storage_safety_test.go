@@ -132,14 +132,14 @@ func TestStorageLegacyExclusions(t *testing.T) {
 	}
 }
 
-func retainedPatch(t *testing.T, m *Manager) (*os.Root, string, string) {
+func retainedPatch(t *testing.T, m *Manager, blankPackageLine bool) (*os.Root, string, string) {
 	t.Helper()
 	root := installationRoot(t, m, Endfield)
 	initial, _ := localPlan(t, root, Endfield, "1.0")
 	old, err := m.Install(t.Context(), initial, nil)
 	requireOK(t, err)
 	pp := &patchPlan{oldVersion: old.Version, oldManifest: old.ManifestMD5}
-	p, base := splitPlan(t, root, Endfield, "2.0", pp)
+	p, base := splitPlan(t, root, Endfield, "2.0", pp, blankPackageLine)
 	cache := patchCacheBase(base, pp)
 	for _, dir := range []string{"game", "patch-staging"} {
 		requireOK(t, makeDirs(root, path.Join(base, dir)))
@@ -162,12 +162,32 @@ func retainedPatch(t *testing.T, m *Manager) (*os.Root, string, string) {
 	return root, base, cache
 }
 
+func TestStorageLegacyPatchInvalidLines(t *testing.T) {
+	const valid = `{"path":"Endfield.exe"}`
+	for _, input := range []string{
+		"\n \t\r\n",
+		valid + "\n\n{",
+		valid + "\n\n" + `{"path":"ENDFIELD.exe"}`,
+		valid + "\n\n" + `{"path":"../outside"}`,
+	} {
+		if _, err := parseManifestLines([]byte(input), true); err == nil {
+			t.Errorf("accepted invalid package_files %q", input)
+		}
+	}
+}
+
 func TestStorageLegacyPatch(t *testing.T) {
-	for _, kind := range []string{"complete", "wrong-group", "missing-target", "ambiguous", "partial", "wrong-game"} {
+	for _, kind := range []string{"complete", "blank-package-line", "wrong-group", "missing-target", "ambiguous", "partial", "wrong-game"} {
 		t.Run(kind, func(t *testing.T) {
 			m := storageManager(t)
-			root, base, cache := retainedPatch(t, m)
+			root, base, cache := retainedPatch(t, m, kind == "blank-package-line")
 			switch kind {
+			case "blank-package-line":
+				data, err := root.ReadFile(path.Join(base, "game/package_files"))
+				requireOK(t, err)
+				if _, err := decodeManifest(data); err == nil {
+					t.Fatal("target manifest parser accepted a blank line")
+				}
 			case "wrong-group":
 				other := path.Join(base, "differential-"+strings.Repeat("a", 32))
 				requireOK(t, root.Rename(cache, other))
@@ -184,7 +204,7 @@ func TestStorageLegacyPatch(t *testing.T) {
 			}
 			s := scanTestStorage(t, m)
 			r := s.CleanChannel(t.Context(), Endfield)
-			if kind == "complete" {
+			if kind == "complete" || kind == "blank-package-line" {
 				if r.Err != nil || r.Removed != 2 {
 					t.Fatal(r, s.Channels)
 				}
@@ -209,7 +229,7 @@ func TestStorageFailedPatchThenFull(t *testing.T) {
 	old, err := m.Install(t.Context(), initial, nil)
 	requireOK(t, err)
 	pp := &patchPlan{oldVersion: old.Version, oldManifest: old.ManifestMD5}
-	patch, base := splitPlan(t, root, Arknights, "2.0", pp)
+	patch, base := splitPlan(t, root, Arknights, "2.0", pp, false)
 	cache := patchCacheBase(base, pp)
 	// Fail a real local patch before publication. Use a full ZIP of the
 	// same target and the same external verification manifest for recovery.

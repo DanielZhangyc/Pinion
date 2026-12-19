@@ -331,11 +331,18 @@ func decodeManifest(data []byte) ([]File, error) {
 	if padding < 1 || padding > block.BlockSize() || !bytes.Equal(plain[len(plain)-padding:], bytes.Repeat([]byte{byte(padding)}, padding)) {
 		return nil, errors.New("invalid manifest PKCS7 padding")
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(plain[:len(plain)-padding]))
+	return parseManifestLines(plain[:len(plain)-padding], false)
+}
+
+func parseManifestLines(plain []byte, skipBlank bool) ([]File, error) {
+	scanner := bufio.NewScanner(bytes.NewReader(plain))
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	var files []File
 	seen := map[string]bool{}
 	for scanner.Scan() {
+		if skipBlank && len(bytes.TrimSpace(scanner.Bytes())) == 0 {
+			continue
+		}
 		var f File
 		if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
 			return nil, err

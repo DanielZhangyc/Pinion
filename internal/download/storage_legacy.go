@@ -289,7 +289,12 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 	if err != nil {
 		return err
 	}
-	replacements, err := decodeManifest(data)
+	plain, err := decryptPatchMetadata(data)
+	if err != nil {
+		return err
+	}
+	// Match checkPackageFiles: blank lines are allowed only in package_files.
+	replacements, err := parseManifestLines(plain, true)
 	if err != nil {
 		return err
 	}

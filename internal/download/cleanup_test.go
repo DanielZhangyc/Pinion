@@ -33,7 +33,7 @@ func installationRoot(t *testing.T, m *Manager, game GameID) *os.Root {
 }
 
 func localPlan(t *testing.T, root *os.Root, game GameID, version string) (Plan, string) {
-	return splitPlan(t, root, game, version, nil)
+	return splitPlan(t, root, game, version, nil, false)
 }
 
 func fixtureExecutable(game GameID) string {
@@ -43,7 +43,7 @@ func fixtureExecutable(game GameID) string {
 	return "Arknights.exe"
 }
 
-func splitPlan(t *testing.T, root *os.Root, game GameID, version string, pp *patchPlan) (Plan, string) {
+func splitPlan(t *testing.T, root *os.Root, game GameID, version string, pp *patchPlan, blankPackageLine bool) (Plan, string) {
 	t.Helper()
 	payload := []byte(string(game) + " " + version)
 	file := File{Path: fixtureExecutable(game), Size: int64(len(payload)), MD5: sumMD5(payload)}
@@ -66,12 +66,18 @@ func splitPlan(t *testing.T, root *os.Root, game GameID, version string, pp *pat
 		requireOK(t, err)
 		block, err := aes.NewCipher(key)
 		requireOK(t, err)
-		pad := aes.BlockSize - len(manifest)%aes.BlockSize
-		data := bytes.Clone(manifest)
-		data = append(data, bytes.Repeat([]byte{byte(pad)}, pad)...)
-		cipher.NewCBCEncrypter(block, iv).CryptBlocks(data, data)
-		// This one-replacement patch has identical target and package lists.
-		manifest, pp.manifest = data, data
+		encrypt := func(plain []byte) []byte {
+			pad := aes.BlockSize - len(plain)%aes.BlockSize
+			data := append(bytes.Clone(plain), bytes.Repeat([]byte{byte(pad)}, pad)...)
+			cipher.NewCBCEncrypter(block, iv).CryptBlocks(data, data)
+			return data
+		}
+		pp.manifest = encrypt(manifest)
+		data := pp.manifest
+		if blankPackageLine {
+			data = encrypt(append([]byte{'\n'}, manifest...))
+		}
+		manifest = pp.manifest
 		out, err = w.Create("package_files")
 		requireOK(t, err)
 		_, err = out.Write(data)
@@ -269,7 +275,7 @@ func TestCleanupDifferential(t *testing.T) {
 			old, err := m.Install(t.Context(), initial, nil)
 			requireOK(t, err)
 			pp := &patchPlan{oldVersion: old.Version, oldManifest: old.ManifestMD5}
-			p, base := splitPlan(t, root, game, "2.0", pp)
+			p, base := splitPlan(t, root, game, "2.0", pp, false)
 			cache := patchCacheBase(base, pp)
 			for _, dir := range []string{"game", "patch-staging", "cache"} {
 				requireOK(t, makeDirs(root, path.Join(base, dir)))
