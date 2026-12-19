@@ -21,17 +21,19 @@ import (
 // These models are confined to the UI thread. Workers capture immutable job
 // inputs and publish their results with Window.Update.
 type downloadJob struct {
-	state       app.DownloadState
-	cancel      context.CancelFunc
-	token       uint64
-	started     bool
-	installed   download.Record
-	checkCancel context.CancelFunc
-	checkedAt   time.Time
-	update      app.GameUpdateState
-	latest      *download.VersionInfo
-	offer       downloadOffer
-	forceFull   bool
+	state            app.DownloadState
+	cancel           context.CancelFunc
+	token            uint64
+	started          bool
+	installed        download.Record
+	checkCancel      context.CancelFunc
+	checkedAt        time.Time
+	update           app.GameUpdateState
+	latest           *download.VersionInfo
+	offer            downloadOffer
+	forceFull        bool
+	uninstallCancel  context.CancelFunc
+	uninstallPending bool
 }
 
 // Signed URLs may refresh while the download choice and its cost stay fixed.
@@ -102,6 +104,7 @@ func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store)
 	screen.OnDownload(d.act)
 	screen.OnFullUpdate(d.fullUpdate)
 	screen.OnOpenDownload(d.openDirectory)
+	screen.OnUninstall(d.prepareUninstall)
 	screen.OnSelectChannel(d.selectChannel)
 	screen.OnAccentColorChange(d.selectAccentColor)
 	screen.OnChangeEndfieldGraphics(d.changeEndfieldGraphics)
@@ -145,6 +148,9 @@ func (d *downloads) update(fn func()) {
 
 func (d *downloads) setDirectory(directory string) {
 	for _, job := range d.jobs {
+		if job.uninstallCancel != nil {
+			job.uninstallCancel()
+		}
 		if job.checkCancel != nil {
 			job.checkCancel()
 		}
@@ -160,6 +166,7 @@ func (d *downloads) setDirectory(directory string) {
 			job.state.Stage = "loading-record"
 		}
 		d.jobs[key] = job
+		d.screen.SetUninstallState(key, app.UninstallIdle)
 		d.screen.SetDownload(key, job.state)
 		d.screen.SetGameUpdate(key, app.GameUpdateState{})
 		if directory == "" {
@@ -171,18 +178,7 @@ func (d *downloads) setDirectory(directory string) {
 				if d.generation != generation || job.token != 0 {
 					return
 				}
-				if errors.Is(err, os.ErrNotExist) {
-					job.state = app.DownloadState{}
-					d.screen.SetDownload(key, job.state)
-					return
-				}
-				if err != nil {
-					job.state = app.DownloadState{Stage: "failed", Error: fmt.Sprintf("无法读取下载记录：%v", err)}
-				} else {
-					job.state = app.DownloadState{Stage: "completed", Version: record.Version, Directory: record.Directory}
-					job.installed = record
-				}
-				d.screen.SetDownload(key, job.state)
+				d.applyRecord(key, job, record, err)
 				if err == nil {
 					d.checkGameUpdate(key)
 				}
@@ -191,11 +187,34 @@ func (d *downloads) setDirectory(directory string) {
 	}
 }
 
+func (d *downloads) applyRecord(game string, job *downloadJob, record download.Record, err error) {
+	*job = downloadJob{token: job.token}
+	switch {
+	case errors.Is(err, download.ErrUninstallPending):
+		job.installed = record
+		job.uninstallPending = true
+		job.state.Stage = "failed"
+	case err == nil && record.Version != "":
+		job.installed = record
+		job.state = app.DownloadState{Stage: "completed", Version: record.Version, Directory: record.Directory}
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		job.state = app.DownloadState{Stage: "failed", Error: fmt.Sprintf("无法读取下载记录：%v", err)}
+	}
+	d.screen.SetGameUpdate(game, job.update)
+	d.screen.SetDownload(game, job.state)
+	if job.uninstallPending {
+		d.screen.SetUninstallState(game, app.UninstallPartialFailed)
+	}
+}
+
 func (d *downloads) chooseDirectory() {
 	if d.choosing {
 		return
 	}
 	for _, job := range d.jobs {
+		if job.uninstallCancel != nil {
+			return
+		}
 		if job.cancel != nil {
 			d.screen.SetDownloadDirectory(d.directory, false, errors.New("请先暂停下载，再更改目录。"))
 			return
@@ -465,7 +484,7 @@ func (d *downloads) selectAccentColor(hex string) {
 
 func (d *downloads) fullUpdate(game string) {
 	job := d.jobs[game]
-	if job == nil || job.cancel != nil || job.installed.Version == "" || !job.state.Differential || (job.state.Stage != "ready" && job.state.Stage != "failed") || d.choosing || d.screen.GameBusy(game) {
+	if job == nil || job.uninstallCancel != nil || job.cancel != nil || job.installed.Version == "" || !job.state.Differential || (job.state.Stage != "ready" && job.state.Stage != "failed") || d.choosing || d.screen.GameBusy(game) {
 		return
 	}
 	job.forceFull = true
@@ -476,7 +495,7 @@ func (d *downloads) fullUpdate(game string) {
 
 func (d *downloads) act(game string) {
 	job := d.jobs[game]
-	if job == nil || job.state.Stage == "loading-record" || d.directory == "" || d.choosing {
+	if job == nil || job.uninstallCancel != nil || job.uninstallPending || job.state.Stage == "loading-record" || d.directory == "" || d.choosing {
 		return
 	}
 	if job.cancel != nil {
@@ -593,6 +612,22 @@ func (d *downloads) run(ctx context.Context, cancel context.CancelFunc, game, di
 		state := app.DownloadState{Stage: stage, Version: plan.Version, Directory: directory, File: progress.File, DoneBytes: progress.DoneBytes, TotalBytes: progress.TotalBytes, BytesPerSecond: max(0, speed), Updating: updating, Differential: plan.Differential}
 		d.publishProgress(game, token, state)
 	})
+	// Even an interrupted update can atomically replace the old version's
+	// completed.json. Bind the next confirmation to the surviving record.
+	if err != nil && (updating || errors.Is(err, download.ErrUninstallPending)) {
+		var readErr error
+		record, readErr = manager.LoadRecord(download.GameID(game))
+		if readErr != nil {
+			log.Printf("reload %s after install: %v", game, errors.Join(err, readErr, lock.Close()))
+			d.update(func() {
+				job := d.jobs[game]
+				if job.token == token {
+					d.applyRecord(game, job, record, readErr)
+				}
+			})
+			return
+		}
+	}
 	d.finish(game, token, errors.Join(err, lock.Close()), record, plan.Differential)
 }
 
@@ -625,6 +660,9 @@ func (d *downloads) finish(game string, token uint64, err error, record download
 			return
 		}
 		job.cancel = nil
+		if err != nil && job.state.Updating && record.Version != "" {
+			job.installed = record
+		}
 		job.state.BytesPerSecond = 0
 		job.state.Differential = differential
 		switch {
@@ -668,7 +706,7 @@ func (d *downloads) checkGameUpdates() {
 
 func (d *downloads) checkGameUpdate(game string) {
 	job := d.jobs[game]
-	if d.ctx.Err() != nil || d.choosing || job == nil || job.state.Stage != "completed" || job.checkCancel != nil {
+	if d.ctx.Err() != nil || d.choosing || job == nil || job.uninstallCancel != nil || job.state.Stage != "completed" || job.checkCancel != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(d.ctx)
@@ -709,15 +747,16 @@ func (d *downloads) checkGameUpdate(game string) {
 
 func (d *downloads) openDirectory(game string) {
 	job := d.jobs[game]
-	if job == nil || job.state.Stage != "completed" {
+	if job == nil || job.uninstallCancel != nil || job.state.Stage != "completed" {
 		return
 	}
 	directory := job.state.Directory
+	token := job.token
 	go func() {
 		err := mygo.Shell.OpenPath(directory)
 		if err != nil {
 			d.update(func() {
-				if job == d.jobs[game] {
+				if job == d.jobs[game] && job.token == token {
 					job.state.Error = fmt.Sprintf("无法打开游戏目录：%v", err)
 					d.screen.SetDownload(game, job.state)
 				}

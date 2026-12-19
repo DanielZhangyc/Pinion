@@ -86,7 +86,7 @@ func (a *App) uninstallDetails(c *ui.Context, game string, panel *uninstallPanel
 	}
 	available := a.canUninstall(game)
 	state := panel.state
-	if !available {
+	if !available && panel.confirm != nil {
 		state = UninstallBusy
 	}
 	ui.Column(c.Key("uninstall-details")).FillWidth().Gap(space2).Children(func() {
@@ -112,7 +112,7 @@ func (a *App) uninstallDetails(c *ui.Context, game string, panel *uninstallPanel
 		ui.Text(c, message).FillWidth().FontSize(fontBody).TextColor(color)
 	})
 	ui.Row(c.Key("uninstall-actions")).FillWidth().Gap(space3).Children(func() {
-		if panel.confirm == nil {
+		if panel.confirm == nil && available {
 			a.uninstallRetry(c, game)
 		}
 		ui.Spacer(c)

@@ -1338,6 +1338,13 @@ func (a *App) accentSettings(c *ui.Context) {
 
 func (a *App) directorySettings(c *ui.Context) {
 	t := c.Theme()
+	uninstalling := false
+	for _, panel := range a.uninstalls {
+		if panel.state == UninstallRunning {
+			uninstalling = true
+			break
+		}
+	}
 	path := a.downloadDirectory
 	if path == "" {
 		path = "未选择目录"
@@ -1366,7 +1373,7 @@ func (a *App) directorySettings(c *ui.Context) {
 	}, func() {
 		button := ui.ButtonBase(c.Key("choose-directory")).Height(settingsButtonHeight).Padding(0, space4).
 			Gap(space2).Label(label).
-			Disabled(a.directoryBusy || a.onChooseDirectory == nil).OnClick(func() { a.onChooseDirectory() })
+			Disabled(a.directoryBusy || uninstalling || a.onChooseDirectory == nil).OnClick(func() { a.onChooseDirectory() })
 		a.buttonFeedbackStyle(button, t, buttonStyle{
 			primary: a.downloadDirectory == "",
 			radius:  radiusSmall,
