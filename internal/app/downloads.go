@@ -30,6 +30,11 @@ func (a *App) SetDownloadDirectory(path string, busy bool, err error) {
 		a.dismissUninstall(a.selectedGame())
 		if path != a.downloadDirectory {
 			clear(a.uninstalls)
+			for game, state := range a.downloads {
+				if state.Stage == uninstallPending {
+					delete(a.downloads, game)
+				}
+			}
 		}
 		a.closeStorage()
 	}

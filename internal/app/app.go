@@ -799,6 +799,13 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 						a.uninstallDetails(c, game, panel)
 						return
 					}
+					if a.downloads[game].Stage == uninstallPending {
+						ui.Row(c.Key("uninstall-pending")).FillWidth().Gap(space3).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, partialUninstallMessage).FontSize(fontBody).TextColor(t.Danger)
+							a.uninstallRetry(c, game)
+						})
+						return
+					}
 					if a.page == arknights && a.channelSaveError != "" {
 						message := ui.Text(c, "渠道选择未保存，重启后可能恢复原选择").
 							FontSize(fontBody).FontWeight(weightRegular).TextColor(t.Danger)

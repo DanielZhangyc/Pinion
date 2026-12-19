@@ -9,6 +9,11 @@ var uninstallIcon = ui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24" fill="none"
 type UninstallState int
 
 const (
+	uninstallPending        = "uninstall-pending"
+	partialUninstallMessage = "部分文件未移除，请重试"
+)
+
+const (
 	UninstallIdle UninstallState = iota
 	UninstallRunning
 	UninstallBusy
@@ -30,10 +35,15 @@ func (a *App) OnUninstall(prepare func(game string) func()) {
 	a.onUninstall = prepare
 }
 
+// Publish the non-launchable failed download first. Recovery belongs to that
+// download, so dismissing the panel leaves it intact and SetDownload replaces it.
 func (a *App) SetUninstallState(game string, state UninstallState) {
 	if state == UninstallIdle {
 		delete(a.uninstalls, game)
 		return
+	}
+	if state == UninstallPartialFailed && a.downloads[game].Stage == "failed" {
+		a.downloads[game] = DownloadState{Stage: uninstallPending}
 	}
 	a.uninstalls[game] = &uninstallPanel{state: state}
 }
@@ -45,7 +55,8 @@ func (a *App) dismissUninstall(game string) {
 }
 
 func (a *App) canUninstall(game string) bool {
-	return a.onUninstall != nil && a.GameLaunchable(game) && !a.directoryBusy && !a.GameBusy(game)
+	eligible := a.GameLaunchable(game) || a.downloads[game].Stage == uninstallPending
+	return a.onUninstall != nil && eligible && !a.directoryBusy && !a.GameBusy(game)
 }
 
 func (a *App) beginUninstall(game string) {
@@ -80,7 +91,7 @@ func (a *App) uninstallDetails(c *ui.Context, game string, panel *uninstallPanel
 	ui.Column(c.Key("uninstall-details")).FillWidth().Gap(space2).Children(func() {
 		ui.Text(c, "卸载 "+name).FontSize(fontBodyLg).FontWeight(weightSemibold)
 		if state == UninstallIdle {
-			ui.Text(c, "将移除 "+name+" 的游戏文件、相关下载缓存与记录，保留存档、个人文件、配置及其他渠道。").
+			ui.Text(c, "将移除 "+name+" 的游戏文件、下载缓存与安装记录。").
 				FillWidth().FontSize(fontBody).TextColor(t.TextMuted)
 			return
 		}
@@ -95,15 +106,15 @@ func (a *App) uninstallDetails(c *ui.Context, game string, panel *uninstallPanel
 		case UninstallFailed:
 			message = "卸载失败，请重试"
 		case UninstallPartialFailed:
-			message = "部分文件未移除，请重试"
+			message = partialUninstallMessage
 		}
 		ui.Text(c, message).FillWidth().FontSize(fontBody).TextColor(color)
 	})
 	ui.Row(c.Key("uninstall-actions")).FillWidth().Gap(space3).Children(func() {
-		ui.Spacer(c)
 		if panel.confirm == nil {
-			a.runtimeButton(c, "uninstall-retry", "重试", false, !available, func() { a.beginUninstall(game) })
+			a.uninstallRetry(c, game)
 		}
+		ui.Spacer(c)
 		a.runtimeButton(c, "uninstall-cancel", "取消", false, false, func() { a.dismissUninstall(game) })
 		if panel.confirm == nil {
 			return
@@ -124,4 +135,8 @@ func (a *App) uninstallDetails(c *ui.Context, game string, panel *uninstallPanel
 			ui.Text(c, "确认卸载").FontSize(fontBody).FontWeight(weightSemibold)
 		})
 	})
+}
+
+func (a *App) uninstallRetry(c *ui.Context, game string) {
+	a.runtimeButton(c, "uninstall-retry", "重试", false, !a.canUninstall(game), func() { a.beginUninstall(game) })
 }
