@@ -70,7 +70,8 @@ func storageOK(t *testing.T, err error) {
 	}
 }
 
-func TestStorageController(t *testing.T) {
+func runControllerTest(t *testing.T, run func(*testing.T, *mygo.Window, *app.Artwork)) {
+	t.Helper()
 	if os.Getenv(storageChild) != "1" {
 		tmp, err := filepath.EvalSymlinks(t.TempDir())
 		storageOK(t, err)
@@ -82,7 +83,7 @@ func TestStorageController(t *testing.T) {
 		if out, err := install.CombinedOutput(); err != nil {
 			t.Fatalf("install: %v %s", err, out)
 		}
-		child := exec.Command(os.Args[0], "-test.run=^TestStorageController$", "-test.v", "-test.timeout=120s")
+		child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=120s")
 		child.Env = append(env, storageChild+"=1")
 		out, err := child.CombinedOutput()
 		t.Logf("%s", out)
@@ -107,6 +108,14 @@ func TestStorageController(t *testing.T) {
 	defer window.Destroy()
 	art, err := app.LoadArtwork()
 	storageOK(t, err)
+	run(t, window, art)
+}
+
+func TestStorageController(t *testing.T) {
+	runControllerTest(t, testStorageController)
+}
+
+func testStorageController(t *testing.T, window *mygo.Window, art *app.Artwork) {
 	for _, tc := range []struct {
 		name string
 		w, h int
