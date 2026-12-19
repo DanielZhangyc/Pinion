@@ -141,7 +141,6 @@ func testStorageController(t *testing.T, window *mygo.Window, art *app.Artwork) 
 type storageView struct {
 	*ui.Tester
 	d        *downloads
-	events   storageEvents
 	name     string
 	w, h     int
 	launched string
@@ -151,12 +150,9 @@ func newStorageView(t *testing.T, window *mygo.Window, art *app.Artwork, name st
 	screen := app.New()
 	screen.SetArtwork(art)
 	screen.SetRuntime(app.RuntimeState{Stage: "ready"})
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	events := storageEvents{ctx, make(chan struct{}, 1)}
 	dir := filepath.Join(os.Getenv("PINION_TEST_STORAGE_OUTPUT"), name, "Downloads")
-	d := &downloads{screen: screen, window: window, ctx: events, directory: dir, choosing: true, jobs: make(map[string]*downloadJob)}
-	v := &storageView{d: d, events: events, name: name, w: w, h: h}
+	d := &downloads{screen: screen, window: window, ctx: t.Context(), directory: dir, choosing: true, jobs: make(map[string]*downloadJob)}
+	v := &storageView{d: d, name: name, w: w, h: h}
 	screen.OnLaunch(func(game string) { v.launched = game })
 	screen.OnChooseDirectory(d.chooseDirectory)
 	for _, game := range []download.GameID{download.Endfield, download.Arknights, download.ArknightsBilibili} {
@@ -230,18 +226,6 @@ func (v *storageView) click(t *testing.T, label string) {
 	})
 	storageOK(t, err)
 }
-func (v *storageView) wait(t *testing.T) {
-	t.Helper()
-	select {
-	case <-v.events.released:
-	case <-time.After(10 * time.Second):
-		t.Fatal("storage job did not release its context")
-	}
-	mygo.RunOnMain(func() {
-		v.Frame()
-		v.Advance(360 * time.Millisecond)
-	})
-}
 
 func (v *storageView) settingsAfterCleanupFailure(t *testing.T) {
 	for _, game := range []string{"endfield", "arknights", "arknights-bilibili"} {
@@ -303,8 +287,7 @@ func (v *storageView) settingsShot(t *testing.T) {
 
 func (v *storageView) locks(t *testing.T) {
 	dir := v.d.directory
-	s, err := download.ScanStorage(t.Context(), dir, paths.Layout{})
-	storageOK(t, err)
+	v.d.choosing = false
 	official, err := launch.LockForUpdate(download.Arknights, dir)
 	storageOK(t, err)
 	defer official.Close()
@@ -315,19 +298,7 @@ func (v *storageView) locks(t *testing.T) {
 	storageOK(t, err)
 	defer file.Close()
 	storageOK(t, syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
-	for _, game := range []download.GameID{download.Endfield, download.ArknightsBilibili} {
-		lock, err := launch.LockForUpdate(game, dir)
-		storageOK(t, err)
-		result := s.CleanChannel(t.Context(), game)
-		storageOK(t, lock.Close())
-		if game == download.Endfield {
-			if !errors.Is(result.Err, download.ErrStorageBusy) || result.Remaining != 1 || result.Removed != 0 {
-				t.Fatal(result)
-			}
-		} else if result.Err != nil || result.Removed != 1 {
-			t.Fatal(result)
-		}
-	}
+	v.idleCleanup(t, time.Now())
 	for _, game := range []download.GameID{download.Endfield, download.Arknights, download.ArknightsBilibili} {
 		_, err := os.Stat(filepath.Join(dir, string(game), "versions", "2.0", "cache", "package.zip.002"))
 		if game == download.ArknightsBilibili {
@@ -339,7 +310,28 @@ func (v *storageView) locks(t *testing.T) {
 		}
 		_, err = download.New(dir).LoadRecord(game)
 		storageOK(t, err)
+		if !v.d.screen.GameLaunchable(string(game)) {
+			t.Fatal("maintenance changed launch state", game)
+		}
 	}
+	storageOK(t, file.Close())
+	storageOK(t, official.Close())
+	v.idleCleanup(t, time.Now().Add(2*time.Minute))
+	for _, game := range []download.GameID{download.Endfield, download.Arknights} {
+		if _, err := os.Stat(cachePack(dir, game)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s did not retry after lock release: %v", game, err)
+		}
+	}
+}
+
+func cachePack(dir string, game download.GameID) string {
+	return filepath.Join(dir, string(game), "versions", "2.0", "cache", "package.zip.002")
+}
+
+func (v *storageView) idleCleanup(t *testing.T, now time.Time) {
+	t.Helper()
+	mygo.RunOnMain(func() { v.d.maintainCaches(now) })
+	v.awaitController(t, func() bool { return v.d.maintenance == nil })
 }
 
 func (v *storageView) checking(t *testing.T) {
@@ -351,7 +343,12 @@ func (v *storageView) checking(t *testing.T) {
 	job := v.d.jobs["arknights"]
 	v.d.choosing = false
 	job.state.Stage = "ready"
+	// Observe only this action. Other maintenance workers own independent
+	// child contexts and must not satisfy the release assertion below.
+	events := storageEvents{v.d.ctx, make(chan struct{}, 1)}
+	v.d.ctx = events
 	v.d.act("arknights")
+	v.d.ctx = events.Context
 	if job.cancel == nil || !job.started || !job.state.Updating || job.state.Stage != "checking" {
 		t.Fatal("update did not start")
 	}
@@ -363,9 +360,21 @@ func (v *storageView) checking(t *testing.T) {
 	if v.d.choosing || v.d.directory == "" || v.d.screen.GameLaunchable("arknights") {
 		t.Fatal("active update allowed a directory change or launch")
 	}
+	v.idleCleanup(t, time.Now())
+	if _, err := os.Stat(cachePack(v.d.directory, download.Arknights)); err != nil {
+		t.Fatalf("cleaned during update resolution: %v", err)
+	}
+	if _, err := os.Stat(cachePack(v.d.directory, download.ArknightsBilibili)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unrelated channel not cleaned: %v", err)
+	}
 	v.d.choosing = true
 	storageOK(t, writer.Close())
-	v.wait(t)
+	select {
+	case <-events.released:
+	case <-time.After(10 * time.Second):
+		t.Fatal("update did not release its context")
+	}
+	v.awaitController(t, func() bool { return job.cancel == nil })
 	if job.cancel != nil || !strings.Contains(job.state.Error, "ownership marker mismatch") {
 		t.Fatalf("unexpected update outcome: %+v", job.state)
 	}

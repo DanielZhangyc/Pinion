@@ -32,6 +32,7 @@ type launches struct {
 	games            map[string]*gameLaunch
 	onGames          func(bool, error)
 	graphicsSnapshot func() (*settings.EndfieldGraphics, bool)
+	yieldCache       func(string) <-chan struct{}
 }
 
 type gameLaunch struct {
@@ -99,12 +100,12 @@ func lockIdleGames(ctx context.Context) (func() error, error) {
 	return release, nil
 }
 
-func startLaunches(window *mygo.Window, screen *app.App, store *settings.Store, onGames func(bool, error), graphicsSnapshot func() (*settings.EndfieldGraphics, bool)) (*launches, error) {
+func startLaunches(window *mygo.Window, screen *app.App, store *settings.Store, onGames func(bool, error), graphicsSnapshot func() (*settings.EndfieldGraphics, bool), yieldCache func(string) <-chan struct{}) (*launches, error) {
 	if store == nil {
 		return nil, errors.New("settings store is nil")
 	}
 	ctx, cancel := context.WithCancel(wine.WithAppVersion(context.Background(), mygo.App.Version()))
-	l := &launches{window: window, screen: screen, ctx: ctx, store: store, games: make(map[string]*gameLaunch), onGames: onGames, graphicsSnapshot: graphicsSnapshot}
+	l := &launches{window: window, screen: screen, ctx: ctx, store: store, games: make(map[string]*gameLaunch), onGames: onGames, graphicsSnapshot: graphicsSnapshot, yieldCache: yieldCache}
 	for _, game := range launchGames {
 		l.games[string(game.id)] = &gameLaunch{}
 	}
@@ -289,7 +290,12 @@ func (l *launches) start(game string) {
 		return
 	}
 	g := l.games[game]
+	released := l.yieldCache(game)
 	go func() {
+		if err := waitForCache(l.ctx, released); err != nil {
+			l.finish(game, err)
+			return
+		}
 		directory, opts, err := l.loadLaunchSettings(req)
 		if err != nil {
 			l.finish(game, err)

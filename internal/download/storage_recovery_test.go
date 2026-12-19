@@ -42,10 +42,9 @@ func TestStorageBackupIsNotAnInstall(t *testing.T) {
 			for i, name := range []string{"backup1", "backup2"} {
 				requireOK(t, root.Rename(name, packName(base, i)))
 			}
-			s := scanTestStorage(t, m)
-			result := s.CleanChannel(t.Context(), Arknights)
-			if s.Channels[Arknights].Volumes != 0 || result.Removed != 0 {
-				t.Fatalf("backup offered or deleted: %+v", result)
+			result := maintain(t, m, Arknights)
+			if result.Err == nil || result.Removed != 0 {
+				t.Fatalf("backup accepted or deleted: %+v", result)
 			}
 			for i, part := range parts {
 				requireBytes(t, root, packName(base, i), string(part))
@@ -66,20 +65,19 @@ func TestStorageReceiptWriteInterrupted(t *testing.T) {
 	}
 	m := storageManager(t)
 	root, base := retainedInstall(t, m, Arknights, true)
-	s := scanTestStorage(t, m)
 	var original syscall.Rlimit
 	requireOK(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &original))
 	limited := original
 	limited.Cur = 32
 	signal.Ignore(syscall.SIGXFSZ)
 	requireOK(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limited))
-	r := s.CleanChannel(t.Context(), Arknights)
+	r := maintain(t, m, Arknights)
 	requireOK(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &original))
 	if r.Removed != 0 || !errors.Is(r.Err, syscall.EFBIG) {
 		t.Fatalf("expected EFBIG, got %+v", r)
 	}
 	requireGone(t, root, path.Join(base, legacyReceiptFile))
-	retry := scanTestStorage(t, m).CleanChannel(t.Context(), Arknights)
+	retry := maintain(t, m, Arknights)
 	if retry.Err != nil || retry.Removed != 2 {
 		t.Fatalf("receipt retry %+v", retry)
 	}
@@ -88,8 +86,7 @@ func TestStorageReceiptWriteInterrupted(t *testing.T) {
 func TestStorageReceiptNoReplace(t *testing.T) {
 	m := storageManager(t)
 	root, base := retainedInstall(t, m, Arknights, true)
-	s := scanTestStorage(t, m)
-	candidate := s.candidates[Arknights]
+	_, candidate := cacheCandidate(t, m, Arknights)
 	requireOK(t, candidate.verifyVolumes(t.Context(), root))
 	name := path.Join(base, legacyReceiptFile)
 	requireOK(t, root.WriteFile(name, []byte("other writer"), 0600))
@@ -113,7 +110,7 @@ func TestStorageSameVersionSwitch(t *testing.T) {
 			second()
 		}
 		legacyRecords(t, root, record)
-		result := scanTestStorage(t, m).CleanChannel(t.Context(), Arknights)
+		result := maintain(t, m, Arknights)
 		if partial && result.Removed != 1 || !partial && result.Removed != 2 {
 			t.Fatal(result)
 		}
@@ -130,18 +127,11 @@ func TestStorageSameVersionSwitch(t *testing.T) {
 		if restored.CompletedAt.Equal(record.CompletedAt) {
 			t.Fatal("did not switch")
 		}
-		s := scanTestStorage(t, m)
-		if s.Partial {
-			t.Errorf("partial=%v: %+v", partial, s.Channels)
+		retry := maintain(t, m, Arknights)
+		if retry.Err != nil || partial && retry.Removed != 1 || !partial && retry.Removed != 0 {
+			t.Fatal(retry)
 		}
-		if partial {
-			retry := s.CleanChannel(t.Context(), Arknights)
-			if retry.Err != nil || retry.Removed != 1 {
-				t.Fatal(retry)
-			}
-		} else if s.Channels[Arknights].Volumes != 0 {
-			t.Fatal(s.Channels)
-		}
+		requireGone(t, root, packName(base, 1))
 	}
 }
 
@@ -219,9 +209,8 @@ func TestStorageLegacyPatchSameVersionSwitch(t *testing.T) {
 			}
 			requireBytes(t, root, first, string(data))
 			for attempt := range 2 {
-				s := scanTestStorage(t, New(m.root))
-				result := s.CleanChannel(t.Context(), Endfield)
-				t.Logf("pass %d: offered=%d cleanup=%+v", attempt, s.Channels[Endfield].Volumes, result)
+				result := maintain(t, New(m.root), Endfield)
+				t.Logf("pass %d: cleanup=%+v", attempt, result)
 				if kind == "original" {
 					if attempt == 0 && (result.Err != nil || result.Removed != 2) {
 						t.Fatal(result)
@@ -230,8 +219,8 @@ func TestStorageLegacyPatchSameVersionSwitch(t *testing.T) {
 					requireGone(t, root, second)
 					continue
 				}
-				if result.Removed != 0 || s.Channels[Endfield].Volumes != 0 {
-					t.Errorf("offered or removed a replaced patch group: %+v", result)
+				if result.Removed != 0 || result.Err == nil {
+					t.Errorf("accepted or removed a replaced patch group: %+v", result)
 				}
 				requireBytes(t, root, first, string(data))
 				requireBytes(t, root, second, string(tail))
@@ -283,12 +272,11 @@ func TestStorageIsolatedRecovery(t *testing.T) {
 				requireOK(t, root.Rename(dir, path.Join(path.Dir(name), "other")))
 				requireOK(t, root.Symlink("other", dir))
 			}
-			s := scanTestStorage(t, m)
 			requireBytes(t, root, isolated, string(original))
-			r := s.CleanChannel(t.Context(), Endfield)
+			r := maintain(t, m, Endfield)
 			if kind == "original" || kind == "conflict" {
 				if r.Removed != 1 || r.Err != nil {
-					t.Fatal(r, s.Channels)
+					t.Fatal(r)
 				}
 				requireGone(t, root, isolated)
 				if kind == "conflict" {
@@ -337,9 +325,8 @@ func TestStorageCentralDirectoryOrder(t *testing.T) {
 	unlock1()
 	unlock2()
 	legacyRecords(t, root, r)
-	s := scanTestStorage(t, m)
-	result := s.CleanChannel(t.Context(), ArknightsBilibili)
+	result := maintain(t, m, ArknightsBilibili)
 	if result.Err != nil || result.Removed != 2 {
-		t.Fatal(result, s.Channels)
+		t.Fatal(result)
 	}
 }

@@ -34,6 +34,7 @@ type downloadJob struct {
 	forceFull        bool
 	uninstallCancel  context.CancelFunc
 	uninstallPending bool
+	cache            cacheSchedule
 }
 
 // A refreshed binding can have a new version-record inode even though the
@@ -92,6 +93,7 @@ type downloads struct {
 	generation     uint64
 	nextToken      uint64
 	jobs           map[string]*downloadJob
+	maintenance    *cacheWork
 	activeGraphics *settings.EndfieldGraphics
 	graphicsLoaded bool
 	// saving serializes downloads-side preference writes so latest-selection guards stay ordered.
@@ -117,7 +119,7 @@ func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store)
 	screen.OnAccentColorChange(d.selectAccentColor)
 	screen.OnChangeEndfieldGraphics(d.changeEndfieldGraphics)
 	screen.SetEndfieldGraphics(app.DefaultEndfieldGraphicsState(), true, nil)
-	window.OnFocus(func() { d.update(d.checkGameUpdates) })
+	window.OnFocus(func() { d.update(d.idle) })
 	screen.SetDownloadDirectory("", true, nil)
 	initialChannel := d.channel.Load()
 	initialAccent := d.accent.Load()
@@ -135,7 +137,7 @@ func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store)
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				d.update(d.checkGameUpdates)
+				d.update(d.idle)
 			}
 		}
 	}()
@@ -155,6 +157,7 @@ func (d *downloads) update(fn func()) {
 }
 
 func (d *downloads) setDirectory(directory string) {
+	d.yieldCache("")
 	for _, job := range d.jobs {
 		if job.uninstallCancel != nil {
 			job.uninstallCancel()
@@ -189,6 +192,7 @@ func (d *downloads) setDirectory(directory string) {
 				d.applyRecord(key, job, record, err)
 				if err == nil {
 					d.checkGameUpdate(key)
+					d.maintainCaches(time.Now())
 				}
 			})
 		}()
@@ -229,6 +233,7 @@ func (d *downloads) chooseDirectory() {
 		}
 	}
 	d.choosing = true
+	d.yieldCache("")
 	d.screen.SetDownloadDirectory(d.directory, true, nil)
 	previous := d.directory
 	go func() {
@@ -550,11 +555,15 @@ func (d *downloads) act(game string) {
 	job.state.Stage, job.state.Error, job.state.BytesPerSecond = "checking", "", 0
 	job.state.Updating = updating
 	d.screen.SetDownload(game, job.state)
-	go d.run(ctx, cancel, game, directory, token, install, updating, job.forceFull, job.offer)
+	go d.run(ctx, cancel, game, directory, token, install, updating, job.forceFull, job.offer, d.yieldCache(game))
 }
 
-func (d *downloads) run(ctx context.Context, cancel context.CancelFunc, game, directory string, token uint64, install, updating, forceFull bool, accepted downloadOffer) {
+func (d *downloads) run(ctx context.Context, cancel context.CancelFunc, game, directory string, token uint64, install, updating, forceFull bool, accepted downloadOffer, released <-chan struct{}) {
 	defer cancel()
+	if err := waitForCache(ctx, released); err != nil {
+		d.finish(game, token, err, download.Record{}, false)
+		return
+	}
 	if _, err := settings.ValidateDirectory(directory); err != nil {
 		d.finish(game, token, err, download.Record{}, false)
 		return
@@ -689,6 +698,7 @@ func (d *downloads) finish(game string, token uint64, err error, record download
 			job.state = app.DownloadState{Stage: "completed", Version: record.Version, Directory: record.Directory}
 			job.installed = record
 			job.started = false
+			job.cache = cacheSchedule{}
 			job.offer = downloadOffer{}
 			job.forceFull = false
 			job.latest = nil
@@ -698,6 +708,7 @@ func (d *downloads) finish(game string, token uint64, err error, record download
 		d.screen.SetDownload(game, job.state)
 		if err == nil {
 			d.checkGameUpdate(game)
+			d.maintainCaches(time.Now())
 		}
 	})
 }

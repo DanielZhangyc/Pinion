@@ -16,9 +16,9 @@ func TestStorageChanges(t *testing.T) {
 			m := storageManager(t)
 			root, base := retainedInstall(t, m, Arknights, true)
 			name := packName(base, 1)
-			s := scanTestStorage(t, m)
-			if s.Channels[Arknights].Volumes != 2 {
-				t.Fatal(s.Channels)
+			c, s := cacheCandidate(t, m, Arknights)
+			if len(s.volumes) != 2 {
+				t.Fatal(s.volumes)
 			}
 			switch kind {
 			case "root":
@@ -59,9 +59,9 @@ func TestStorageChanges(t *testing.T) {
 			case "hard-link":
 				requireOK(t, root.Link(name, name+".alias"))
 			}
-			r := s.CleanChannel(t.Context(), Arknights)
-			if !errors.Is(r.Err, ErrStorageChanged) || r.Removed != 0 || r.Remaining != 2 {
-				t.Fatalf("%+v", r)
+			n, err := s.clean(t.Context(), c)
+			if !errors.Is(err, ErrStorageChanged) || n != 0 {
+				t.Fatalf("%d %v", n, err)
 			}
 			for i := range 2 {
 				_, err := root.Stat(packName(base, i))
@@ -120,8 +120,7 @@ func TestStorageLegacyExclusions(t *testing.T) {
 				requireOK(t, root.WriteFile(second, data, 0600))
 				requireOK(t, root.Chtimes(second, info.ModTime(), info.ModTime()))
 			}
-			s := scanTestStorage(t, m)
-			r := s.CleanChannel(t.Context(), Arknights)
+			r := maintain(t, m, Arknights)
 			if r.Removed != 0 || r.Err == nil {
 				t.Fatalf("deleted unproven group: %+v", r)
 			}
@@ -202,11 +201,10 @@ func TestStorageLegacyPatch(t *testing.T) {
 			case "wrong-game":
 				requireOK(t, root.WriteFile(path.Join(base, "game/Endfield.exe"), []byte("endfield 9.0"), 0600))
 			}
-			s := scanTestStorage(t, m)
-			r := s.CleanChannel(t.Context(), Endfield)
+			r := maintain(t, m, Endfield)
 			if kind == "complete" || kind == "blank-package-line" {
 				if r.Err != nil || r.Removed != 2 {
-					t.Fatal(r, s.Channels)
+					t.Fatal(r)
 				}
 				requireGone(t, root, packName(cache, 0))
 				_, err := m.LoadRecord(Endfield)
@@ -259,10 +257,9 @@ func TestStorageFailedPatchThenFull(t *testing.T) {
 	unlock1()
 	unlock2()
 	legacyRecords(t, root, r)
-	s := scanTestStorage(t, m)
-	result := s.CleanChannel(t.Context(), Arknights)
+	result := maintain(t, m, Arknights)
 	if result.Err != nil || result.Removed != 2 {
-		t.Fatal(result, s.Channels)
+		t.Fatal(result)
 	}
 	for i := range 2 {
 		requireGone(t, root, packName(base, i))
@@ -303,14 +300,22 @@ func TestStorageReceiptProtection(t *testing.T) {
 				next, _ := localPlan(t, root, Endfield, "2.0")
 				_, err := m.Install(t.Context(), next, nil)
 				requireOK(t, err)
+				// A version record and volume list without activation
+				// proof are still recovery material.
+				requireOK(t, root.Remove(path.Join(base, ownershipFile)))
 			}
-			s := scanTestStorage(t, m)
-			result := s.CleanChannel(t.Context(), Endfield)
+			result := maintain(t, m, Endfield)
 			if kind == "identical-replacement" || kind == "changed-content" {
 				if result.Removed != 1 || result.Err != nil {
 					t.Fatal(result)
 				}
 				requireGone(t, root, packName(base, 1))
+			} else if kind == "old-version" {
+				if result.Removed != 0 || result.Err != nil {
+					t.Fatal(result)
+				}
+				_, err := root.Stat(packName(base, 1))
+				requireOK(t, err)
 			} else if result.Removed != 0 || result.Err == nil {
 				t.Fatal(result)
 			}

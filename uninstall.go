@@ -48,11 +48,15 @@ func (d *downloads) prepareUninstall(game string) func() {
 		job.uninstallCancel = cancel
 		d.screen.SetUninstallState(game, app.UninstallRunning)
 		d.screen.SetDownload(game, app.DownloadState{Stage: "uninstalling"})
-		go d.uninstall(ctx, cancel, directory, confirmed, job, job.token, generation)
+		go d.uninstall(ctx, cancel, directory, confirmed, job, job.token, generation, d.yieldCache(game))
 	}
 }
 
-func (d *downloads) uninstall(ctx context.Context, cancel context.CancelFunc, directory string, confirmed download.Record, job *downloadJob, token, generation uint64) {
+func (d *downloads) uninstall(ctx context.Context, cancel context.CancelFunc, directory string, confirmed download.Record, job *downloadJob, token, generation uint64, released <-chan struct{}) {
+	if err := waitForCache(ctx, released); err != nil {
+		cancel()
+		return
+	}
 	game := string(confirmed.Game)
 	manager := download.New(directory)
 	lock, err := launch.LockForUpdate(confirmed.Game, directory)

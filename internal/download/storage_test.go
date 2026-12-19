@@ -5,14 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"sync"
 	"syscall"
 	"testing"
-
-	"pinion/internal/paths"
 )
 
 func storageManager(t *testing.T) *Manager {
@@ -61,11 +58,35 @@ func retainedInstall(t *testing.T, m *Manager, game GameID, legacy bool) (*os.Ro
 	return root, base
 }
 
-func scanTestStorage(t *testing.T, m *Manager) *StorageSnapshot {
+type maintenanceOutcome struct {
+	Removed int
+	Err     error
+}
+
+func maintain(t *testing.T, m *Manager, game GameID) maintenanceOutcome {
 	t.Helper()
-	s, err := ScanStorage(t.Context(), m.root, paths.Layout{})
+	r, err := m.LoadRecord(game)
+	if err != nil {
+		return maintenanceOutcome{Err: err}
+	}
+	n, err := m.MaintainCache(t.Context(), r)
+	return maintenanceOutcome{n, err}
+}
+
+// Capture the same evidence as maintenance before a filesystem change.
+func cacheCandidate(t *testing.T, m *Manager, game GameID) (*storageChannel, *storageCandidate) {
+	t.Helper()
+	c, err := openStorageChannel(m.root, game)
 	requireOK(t, err)
-	return s
+	t.Cleanup(func() { requireOK(t, c.close()) })
+	r, err := loadRecord(c.root, game)
+	requireOK(t, err)
+	s, err := versionStorage(t.Context(), c, r)
+	requireOK(t, err)
+	if s == nil {
+		t.Fatal("no verified volumes")
+	}
+	return c, s
 }
 
 func TestStorageSelection(t *testing.T) {
@@ -77,32 +98,22 @@ func TestStorageSelection(t *testing.T) {
 		requireOK(t, root.WriteFile(name, []byte("keep"), 0600))
 	}
 	requireOK(t, root.Symlink("package.zip.001", path.Join(base, "cache/alias")))
-	before := scanTestStorage(t, m)
+	record, err := m.LoadRecord(Arknights)
+	requireOK(t, err)
 	requireGone(t, root, path.Join(base, legacyReceiptFile))
-	for _, g := range []GameID{Arknights, ArknightsBilibili, Endfield} {
-		u := before.Channels[g]
-		if u.Err != nil || u.Volumes != 2 || u.GameBytes == 0 || u.CompletedBytes == 0 || u.OtherBytes == 0 {
-			t.Fatalf("%s %+v", g, u)
-		}
-		t.Logf("%s %+v", g, u)
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if r := before.CleanChannel(ctx, Arknights); !errors.Is(r.Err, context.Canceled) {
-		t.Fatal(r)
-	}
-	if _, err := ScanStorage(ctx, m.root, paths.Layout{}); !errors.Is(err, context.Canceled) {
+	if _, err := m.MaintainCache(ctx, record); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	requireGone(t, root, path.Join(base, legacyReceiptFile))
-	if r := before.CleanChannel(t.Context(), GameID("../")); !errors.Is(r.Err, ErrStorageChanged) {
-		t.Fatal(r)
+	record.Game = GameID("../")
+	if _, err := m.MaintainCache(t.Context(), record); !errors.Is(err, ErrStorageChanged) {
+		t.Fatal("invalid channel", err)
 	}
-	// Mutating presentation fields must not change what the backend removes.
-	before.Channels[Arknights] = ChannelStorage{}
 	for _, g := range []GameID{Arknights, ArknightsBilibili} {
-		r := before.CleanChannel(t.Context(), g)
-		if r.Err != nil || r.Removed != 2 || r.Remaining != 0 {
+		r := maintain(t, m, g)
+		if r.Err != nil || r.Removed != 2 {
 			t.Fatalf("%s %+v", g, r)
 		}
 		_, err := m.LoadRecord(g)
@@ -119,10 +130,12 @@ func TestStorageSelection(t *testing.T) {
 	if _, err := root.Lstat(path.Join(base, "cache/alias")); err != nil {
 		t.Fatal(err)
 	}
-	after := scanTestStorage(t, m)
-	t.Logf("total %d -> %d", before.TotalBytes, after.TotalBytes)
-	if after.Partial || after.TotalBytes >= before.TotalBytes || after.Channels[Arknights].Volumes != 0 || after.Channels[Endfield].Volumes != 2 {
-		t.Fatalf("%+v", after)
+	if result := maintain(t, m, Arknights); result.Err != nil || result.Removed != 0 {
+		t.Fatal(result)
+	}
+	for i := range 2 {
+		_, err := end.Stat(packName(e, i))
+		requireOK(t, err)
 	}
 }
 
@@ -131,23 +144,20 @@ func TestStorageLegacyResume(t *testing.T) {
 	root, base := retainedInstall(t, m, Arknights, true)
 	name := packName(base, 1)
 	unlock := protectPack(t, root, name)
-	s := scanTestStorage(t, m)
-	r := s.CleanChannel(t.Context(), Arknights)
-	if r.Removed != 1 || r.Remaining != 1 || !errors.Is(r.Err, syscall.EPERM) {
-		t.Fatalf("%+v %+v", r, s.Channels)
+	r := maintain(t, m, Arknights)
+	if r.Removed != 1 || !errors.Is(r.Err, syscall.EPERM) {
+		t.Fatalf("%+v", r)
 	}
 	requireGone(t, root, packName(base, 0))
 	unlock()
-	again := scanTestStorage(t, New(m.root))
-	if again.Channels[Arknights].Volumes != 1 {
-		t.Fatal(again.Channels)
-	}
-	r = again.CleanChannel(t.Context(), Arknights)
-	if r.Err != nil || r.Removed != 1 || r.Remaining != 0 {
+	_, err := root.Lstat(name)
+	requireOK(t, err)
+	r = maintain(t, New(m.root), Arknights)
+	if r.Err != nil || r.Removed != 1 {
 		t.Fatal(r)
 	}
 	requireGone(t, root, name)
-	_, err := m.LoadRecord(Arknights)
+	_, err = m.LoadRecord(Arknights)
 	requireOK(t, err)
 }
 
@@ -161,49 +171,18 @@ func TestStorageRootCommitRetry(t *testing.T) {
 	}
 	_, err := root.Stat(path.Join(base, "completed.json"))
 	requireOK(t, err)
-	pending := scanTestStorage(t, m)
-	if pending.Channels[Endfield].Volumes != 0 {
-		t.Fatal(pending.Channels)
+	if r := maintain(t, m, Endfield); !errors.Is(r.Err, os.ErrNotExist) || r.Removed != 0 {
+		t.Fatal(r)
+	}
+	for i, pack := range p.Packs {
+		requireOK(t, verifyFile(t.Context(), root, packName(base, i), pack.Size, pack.MD5))
 	}
 	requireOK(t, root.Remove("completed.json.tmp"))
 	_, err = m.Install(t.Context(), p, nil)
 	requireOK(t, err)
-	ready := scanTestStorage(t, m)
-	r := ready.CleanChannel(t.Context(), Endfield)
+	r := maintain(t, m, Endfield)
 	if r.Err != nil || r.Removed != 2 {
-		t.Fatal(r, ready.Channels)
-	}
-}
-
-func TestStorageBusyBeforeInstallLock(t *testing.T) {
-	m := storageManager(t)
-	retainedInstall(t, m, Arknights, true)
-	retainedInstall(t, m, ArknightsBilibili, false)
-	layout := paths.Layout{Data: m.root}
-	requireOK(t, os.WriteFile(path.Join(m.root, "settings.json"), []byte("{}"), 0600))
-
-	// Plan resolution is active, but Install has not taken its exclusive lock.
-	s, err := ScanStorage(t.Context(), m.root, layout, Arknights, Endfield)
-	requireOK(t, err)
-	for _, game := range []GameID{Arknights, Endfield} {
-		u := s.Channels[game]
-		if !s.Partial || !errors.Is(u.Err, ErrStorageBusy) || u.Volumes != 0 || s.candidates[game] != nil {
-			t.Fatalf("active %s scanned: %+v", game, u)
-		}
-	}
-	other := s.Channels[ArknightsBilibili]
-	if other.Err != nil || other.Volumes != 2 || s.AppBytes == 0 || s.TotalBytes != s.AppBytes+other.GameBytes+other.CompletedBytes+other.OtherBytes {
-		t.Fatalf("unaffected storage: %+v", s)
-	}
-	next, err := ScanStorage(t.Context(), m.root, layout, ArknightsBilibili)
-	requireOK(t, err)
-	if next.Channels[Arknights].Volumes != 2 || !errors.Is(next.Channels[ArknightsBilibili].Err, ErrStorageBusy) {
-		t.Fatal(next.Channels)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if snapshot, err := ScanStorage(ctx, m.root, layout, Arknights, ArknightsBilibili, Endfield); snapshot != nil || !errors.Is(err, context.Canceled) {
-		t.Fatal(snapshot, err)
+		t.Fatal(r)
 	}
 }
 
@@ -251,12 +230,11 @@ func TestStorageCancelAfterRemoval(t *testing.T) {
 			if tc.remaining == 0 {
 				requireGone(t, root, second)
 			}
-			s := scanTestStorage(t, m)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			result := s.CleanChannel(cancelAfterRemoval{ctx, cancel, root, first}, Arknights)
-			if result.Removed != 1 || result.Remaining != tc.remaining || !errors.Is(result.Err, tc.wantErr) {
-				t.Fatalf("cleanup: %+v", result)
+			n, err := m.MaintainCache(cancelAfterRemoval{ctx, cancel, root, first}, record)
+			if n != 1 || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("cleanup: %d %v", n, err)
 			}
 			requireGone(t, root, first)
 			if tc.remaining != 0 {
@@ -271,70 +249,18 @@ func TestStorageOccupied(t *testing.T) {
 	m := storageManager(t)
 	root, _ := retainedInstall(t, m, Arknights, true)
 	retainedInstall(t, m, ArknightsBilibili, false)
-	s := scanTestStorage(t, m)
 	lock, err := root.Open(".lock")
 	requireOK(t, err)
 	defer lock.Close()
 	requireOK(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
-	busy := scanTestStorage(t, m)
-	if !busy.Partial || !errors.Is(busy.Channels[Arknights].Err, ErrStorageBusy) || busy.Channels[ArknightsBilibili].Volumes != 2 {
-		t.Fatal(busy)
-	}
-	if r := s.CleanChannel(t.Context(), Arknights); !errors.Is(r.Err, ErrStorageBusy) || r.Remaining != 2 {
+	if r := maintain(t, m, Arknights); !errors.Is(r.Err, ErrStorageBusy) || r.Removed != 0 {
 		t.Fatal(r)
 	}
-	if r := s.CleanChannel(t.Context(), ArknightsBilibili); r.Err != nil || r.Removed != 2 {
+	if r := maintain(t, m, ArknightsBilibili); r.Err != nil || r.Removed != 2 {
 		t.Fatal(r)
 	}
-}
-
-func TestStorageAllocation(t *testing.T) {
-	m := storageManager(t)
-	data := m.root
-	layout := paths.Layout{Data: data, Cache: path.Join(data, "Cache"), Logs: path.Join(data, "Logs")}
-	runtime := path.Join(data, "Runtime")
-	requireOK(t, os.MkdirAll(runtime, 0700))
-	requireOK(t, os.MkdirAll(layout.Cache, 0700))
-	file := path.Join(runtime, "sparse")
-	requireOK(t, os.WriteFile(file, []byte("data"), 0600))
-	requireOK(t, os.Truncate(file, 1<<30))
-	info, err := os.Stat(file)
-	requireOK(t, err)
-	allocated := info.Sys().(*syscall.Stat_t).Blocks * 512
-	if allocated >= info.Size() {
-		t.Fatal("file not sparse")
+	requireOK(t, lock.Close())
+	if r := maintain(t, m, Arknights); r.Err != nil || r.Removed != 2 {
+		t.Fatal(r)
 	}
-	requireOK(t, os.Link(file, path.Join(layout.Cache, "alias")))
-	requireOK(t, os.Symlink(runtime, path.Join(layout.Cache, "mapping")))
-	requireOK(t, os.WriteFile(path.Join(data, "unrelated"), []byte("ignore"), 0600))
-	requireOK(t, os.WriteFile(path.Join(data, "settings.json"), []byte("{}"), 0600))
-	for _, dir := range []string{"", data} {
-		s, err := ScanStorage(t.Context(), dir, layout)
-		requireOK(t, err)
-		settings, err := os.Stat(path.Join(data, "settings.json"))
-		requireOK(t, err)
-		if s.Partial || s.RuntimeBytes != allocated || s.AppBytes != settings.Sys().(*syscall.Stat_t).Blocks*512 || s.TotalBytes != allocated+s.AppBytes {
-			t.Fatalf("%+v", s)
-		}
-		t.Logf("logical=%d allocated=%d total=%d", info.Size(), s.RuntimeBytes, s.TotalBytes)
-	}
-	requireOK(t, os.Symlink(runtime, path.Join(data, string(Endfield))))
-	s, err := ScanStorage(t.Context(), data, layout)
-	requireOK(t, err)
-	if !s.Partial || s.Channels[Endfield].Err == nil || s.RuntimeBytes != allocated {
-		t.Fatal(s)
-	}
-}
-
-func TestStorageCloneEstimate(t *testing.T) {
-	m := storageManager(t)
-	root, base := retainedInstall(t, m, Endfield, true)
-	file := path.Join(root.Name(), packName(base, 0))
-	clone := path.Join(m.root, "clone")
-	requireOK(t, exec.Command("cp", "-c", file, clone).Run())
-	u := scanTestStorage(t, m).Channels[Endfield]
-	if u.Volumes != 2 || u.Err != nil || u.EstimateKnown && u.EstimatedBytes >= u.CompletedBytes {
-		t.Fatalf("%+v", u)
-	}
-	t.Logf("cloned volume: %+v", u)
 }

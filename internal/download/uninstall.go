@@ -133,7 +133,7 @@ func (m *Manager) Uninstall(ctx context.Context, confirmed Record) (result error
 	if confirmed.binding.Active.Inode == 0 {
 		return ErrStorageChanged
 	}
-	c, err := openStorageChannel(m.root, confirmed.Game, true)
+	c, err := openStorageChannel(m.root, confirmed.Game)
 	if err != nil {
 		return err
 	}
@@ -237,6 +237,13 @@ func (p *uninstallPlan) collect(ctx context.Context, c *storageChannel, active R
 	if err := p.addVersion(ctx, root, active, files); err != nil {
 		return errors.Join(ErrUninstallUnsafe, err)
 	}
+	return visitActivated(ctx, c, active, func(old Record, files installedFiles) error {
+		return p.addVersion(ctx, root, old, files)
+	})
+}
+
+func visitActivated(ctx context.Context, c *storageChannel, active Record, visit func(Record, installedFiles) error) error {
+	root := c.root
 	entries, err := readStorageDir(root, "versions")
 	if err != nil {
 		return err
@@ -261,7 +268,7 @@ func (p *uninstallPlan) collect(ctx context.Context, c *storageChannel, active R
 		if err != nil {
 			return err
 		}
-		if !singleRegular(info) || info.Size() > metadataLimit || idOf(info).device != p.Binding.Device {
+		if !singleRegular(info) || info.Size() > metadataLimit || idOf(info).device != c.parent.device {
 			continue
 		}
 		data, err := root.ReadFile(name)
@@ -281,7 +288,7 @@ func (p *uninstallPlan) collect(ctx context.Context, c *storageChannel, active R
 			}
 			return err
 		}
-		if err := p.addVersion(ctx, root, old, files); err != nil {
+		if err := visit(old, files); err != nil {
 			return err
 		}
 	}
@@ -294,7 +301,7 @@ func recoverUninstallProof(ctx context.Context, c *storageChannel, r Record) err
 		return err
 	}
 	if source != nil {
-		return source.prepareCleanup(ctx, c, source)
+		return source.prepareCleanup(ctx, c)
 	}
 	// Older differential installs can retain the authenticated target
 	// manifest after all volumes are gone. Without the patch receipt the
@@ -310,7 +317,7 @@ func recoverUninstallProof(ctx context.Context, c *storageChannel, r Record) err
 	if stamp := source.files[target]; stamp.Size > metadataLimit || stamp.Changed > source.cutoff {
 		return ErrUninstallUnsafe
 	}
-	if err := source.checkLegacyPatch(ctx, c.root, nil, true); err != nil {
+	if err := source.checkLegacyPatch(ctx, c.root, nil); err != nil {
 		return err
 	}
 	return source.preserveOwnership(c.root)
@@ -549,10 +556,7 @@ func (v uninstallVersion) remove(ctx context.Context, c *storageChannel, journal
 			return err
 		}
 		if source != nil {
-			if err := source.prepareCleanup(ctx, c, source); err != nil {
-				return err
-			}
-			if err := source.removeVolumes(ctx, root, &CleanupResult{}); err != nil {
+			if _, err := source.clean(ctx, c); err != nil {
 				return err
 			}
 		}

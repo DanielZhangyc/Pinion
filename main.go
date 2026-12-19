@@ -63,7 +63,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		launchCtrl, err := startLaunches(window, screen, store, backgrounds.observeGames, downloadCtrl.graphicsSnapshot)
+		launchCtrl, err := startLaunches(window, screen, store, backgrounds.observeGames, downloadCtrl.graphicsSnapshot, downloadCtrl.yieldCache)
 		if err != nil {
 			log.Fatal(err)
 		}

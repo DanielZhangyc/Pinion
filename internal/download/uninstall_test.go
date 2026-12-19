@@ -376,7 +376,7 @@ func TestUninstallLegacy(t *testing.T) {
 			}
 			requireOK(t, root.Remove(path.Join(base, ownershipFile)))
 			if kind == "full-cleaned" || kind == "patch-cleaned" {
-				result := scanTestStorage(t, m).CleanChannel(t.Context(), game)
+				result := maintain(t, m, game)
 				if result.Err != nil || result.Removed != 2 {
 					t.Fatal(result)
 				}

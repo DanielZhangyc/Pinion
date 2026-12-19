@@ -74,7 +74,7 @@ func TestOwnershipBlocked(t *testing.T) {
 		requireOK(t, verifyFile(t.Context(), root, packName(base, i), pack.Size, pack.MD5))
 	}
 	requireOK(t, root.Remove(name))
-	result := scanTestStorage(t, New(m.root)).CleanChannel(t.Context(), Endfield)
+	result := maintain(t, New(m.root), Endfield)
 	if result.Err != nil || result.Removed != 2 {
 		t.Fatal(result)
 	}
@@ -120,7 +120,7 @@ func TestOwnershipLegacy(t *testing.T) {
 			requireOK(t, root.WriteFile(path.Join(base, "game/extra.save"), []byte("keep"), 0600))
 			if kind == "blocked" {
 				requireOK(t, root.Mkdir(proof, 0700))
-				result := scanTestStorage(t, m).CleanChannel(t.Context(), Endfield)
+				result := maintain(t, m, Endfield)
 				if result.Err == nil || result.Removed != 0 {
 					t.Fatalf("lost only archive: %+v", result)
 				}
@@ -130,7 +130,7 @@ func TestOwnershipLegacy(t *testing.T) {
 				}
 				requireOK(t, root.Remove(proof))
 			}
-			result := scanTestStorage(t, New(m.root)).CleanChannel(t.Context(), Endfield)
+			result := maintain(t, New(m.root), Endfield)
 			if result.Err != nil || result.Removed != 2 {
 				t.Fatal(result)
 			}
@@ -354,7 +354,7 @@ func TestOwnershipOldReceipt(t *testing.T) {
 	if _, err = loadOwnership(root, r); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("receipt alone accepted: %v", err)
 	}
-	result := scanTestStorage(t, m).CleanChannel(t.Context(), r.Game)
+	result := maintain(t, m, r.Game)
 	if result.Removed != 2 || result.Err != nil {
 		t.Fatal(result)
 	}
@@ -368,7 +368,7 @@ func TestOwnershipLegacyReplacement(t *testing.T) {
 	name := path.Join(base, "game/config.ini")
 	requireOK(t, root.WriteFile("incoming", []byte("settings"), 0600))
 	requireOK(t, root.Rename("incoming", name))
-	result := scanTestStorage(t, m).CleanChannel(t.Context(), Endfield)
+	result := maintain(t, m, Endfield)
 	if result.Err != nil || result.Removed != 2 {
 		t.Fatal(result)
 	}

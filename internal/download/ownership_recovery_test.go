@@ -77,9 +77,8 @@ func TestOwnershipOrigin(t *testing.T) {
 					t.Fatal("activation did not refresh")
 				}
 				if mode == "switch-volume" {
-					s := scanTestStorage(t, New(m.root))
-					result := s.CleanChannel(t.Context(), Arknights)
-					if result.Removed != 0 || s.Channels[Arknights].Volumes != 0 {
+					result := maintain(t, New(m.root), Arknights)
+					if result.Removed != 0 || result.Err == nil {
 						t.Fatalf("offered or removed replacement after switch: %+v", result)
 					}
 					for i, pack := range p.Packs {
@@ -96,7 +95,7 @@ func TestOwnershipOrigin(t *testing.T) {
 				requireOK(t, root.Remove(proof))
 			}
 			if mode == "switch" || mode == "extra" {
-				result := scanTestStorage(t, New(m.root)).CleanChannel(t.Context(), Arknights)
+				result := maintain(t, New(m.root), Arknights)
 				if result.Err != nil || result.Removed != 2 {
 					t.Fatal(result)
 				}
@@ -175,9 +174,10 @@ func TestOwnershipStandalone(t *testing.T) {
 		m := storageManager(t)
 		root, base := retainedInstall(t, m, Arknights, true)
 		requireOK(t, root.Remove(path.Join(base, proofName)))
-		s := scanTestStorage(t, m).candidates[Arknights]
+		c, s := cacheCandidate(t, m, Arknights)
 		requireOK(t, s.verifyVolumes(t.Context(), root))
 		requireOK(t, s.saveLegacyReceipt(root))
+		requireOK(t, syscall.Flock(int(c.lock.Fd()), syscall.LOCK_UN))
 		name := path.Join(base, legacyReceiptFile)
 		old, err := root.ReadFile(name)
 		requireOK(t, err)
@@ -194,7 +194,7 @@ func TestOwnershipStandalone(t *testing.T) {
 			r.CompletedAt = time.Now().UTC()
 			legacyRecords(t, root, r)
 		}
-		result := scanTestStorage(t, New(m.root)).CleanChannel(t.Context(), Arknights)
+		result := maintain(t, New(m.root), Arknights)
 		if result.Err != nil || result.Removed != 2 {
 			t.Fatal(result)
 		}
@@ -333,7 +333,7 @@ func TestOwnershipPatchRecovery(t *testing.T) {
 				requireOK(t, err)
 				requireOK(t, root.WriteFile("incoming", data, 0600))
 				requireOK(t, root.Rename("incoming", name))
-				result := scanTestStorage(t, New(m.root)).CleanChannel(t.Context(), Endfield)
+				result := maintain(t, New(m.root), Endfield)
 				if !errors.Is(result.Err, ErrStorageChanged) || result.Removed != 0 {
 					t.Fatal(result)
 				}
@@ -343,7 +343,7 @@ func TestOwnershipPatchRecovery(t *testing.T) {
 				requireGone(t, root, proof)
 				return
 			}
-			result := scanTestStorage(t, New(m.root)).CleanChannel(t.Context(), Endfield)
+			result := maintain(t, New(m.root), Endfield)
 			if result.Err != nil || result.Removed != count {
 				t.Fatal(result)
 			}

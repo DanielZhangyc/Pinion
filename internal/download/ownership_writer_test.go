@@ -497,7 +497,7 @@ func TestOwnershipSpelling(t *testing.T) {
 					r, err = New(m.root).LoadRecord(Arknights)
 					requireOK(t, err)
 				}
-				result := scanTestStorage(t, New(m.root)).CleanChannel(t.Context(), Arknights)
+				result := maintain(t, New(m.root), Arknights)
 				if kind == "legacy" && sensitive {
 					if result.Removed != 0 {
 						t.Fatal("unrelated executable accepted")
