@@ -94,6 +94,7 @@ type downloads struct {
 	nextToken      uint64
 	jobs           map[string]*downloadJob
 	maintenance    *cacheWork
+	manual         *manualCacheRun
 	cachePaused    bool
 	activeGraphics *settings.EndfieldGraphics
 	graphicsLoaded bool
@@ -116,6 +117,7 @@ func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store)
 	screen.OnFullUpdate(d.fullUpdate)
 	screen.OnOpenDownload(d.openDirectory)
 	screen.OnUninstall(d.prepareUninstall)
+	screen.OnCleanCache(d.cleanCaches)
 	screen.OnSelectChannel(d.selectChannel)
 	screen.OnAccentColorChange(d.selectAccentColor)
 	screen.OnChangeEndfieldGraphics(d.changeEndfieldGraphics)
@@ -158,6 +160,7 @@ func (d *downloads) update(fn func()) {
 }
 
 func (d *downloads) setDirectory(directory string) {
+	d.resetManualCache()
 	d.yieldCache("")
 	for _, job := range d.jobs {
 		if job.uninstallCancel != nil {
@@ -234,6 +237,7 @@ func (d *downloads) chooseDirectory() {
 		}
 	}
 	d.choosing = true
+	d.resetManualCache()
 	d.yieldCache("")
 	d.screen.SetDownloadDirectory(d.directory, true, nil)
 	previous := d.directory
