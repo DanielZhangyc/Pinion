@@ -30,6 +30,13 @@ func stageUninstallPlan(t *testing.T, root *os.Root, version, contents string) (
 }
 
 func TestUninstallMissingPointer(t *testing.T) {
+	for _, kind := range []string{"version", "root", "both", "root-version-replaced"} {
+		t.Run(kind, func(t *testing.T) { testMissingPointer(t, kind) })
+	}
+}
+
+func testMissingPointer(t *testing.T, kind string) {
+	t.Helper()
 	m := storageManager(t)
 	root := installationRoot(t, m, Arknights)
 	p, base := localPlan(t, root, Arknights, "1.0")
@@ -45,14 +52,37 @@ func TestUninstallMissingPointer(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireGone(t, root, exe)
-	pointer := path.Join(base, "completed.json")
+	version := path.Join(base, "completed.json")
+	pointer := version
+	if kind != "version" {
+		pointer = "completed.json"
+	}
 	requireOK(t, root.Rename(pointer, "saved"))
+	if kind == "both" {
+		requireOK(t, root.Rename(version, "saved-version"))
+	}
+	if kind == "root-version-replaced" {
+		data, err := root.ReadFile(version)
+		requireOK(t, err)
+		requireOK(t, root.Rename(version, "saved-version"))
+		requireOK(t, root.WriteFile(version, data, 0600))
+	}
 	next := New(m.root)
 	pending, err := next.LoadRecord(Arknights)
 	if !errors.Is(err, ErrUninstallPending) {
 		t.Fatal(err)
 	}
+	if kind == "root-version-replaced" {
+		if err := next.Uninstall(t.Context(), pending); !errors.Is(err, ErrStorageChanged) {
+			t.Fatalf("version replacement accepted: %v", err)
+		}
+		requireBytes(t, root, config, "personal")
+		requireOK(t, root.Rename(version, "replacement"))
+		requireOK(t, root.Rename("saved-version", version))
+	}
 	requireOK(t, next.Uninstall(t.Context(), pending))
+	requireGone(t, root, version)
+	requireGone(t, root, uninstallFile)
 	requireBytes(t, root, config, "personal")
 	_, err = root.Lstat("saved")
 	requireOK(t, err)
@@ -65,14 +95,12 @@ func TestUninstallMissingPointer(t *testing.T) {
 	requireBytes(t, root, config, "personal")
 }
 
-func TestUninstallNestedLink(t *testing.T) {
-	m := storageManager(t)
-	root := installationRoot(t, m, Endfield)
-	const member = "Endfield_Data/StreamingAssets/VFS/replaced.chk"
+func installNested(t *testing.T, m *Manager, root *os.Root, game GameID, member string) (Record, string) {
+	t.Helper()
 	var buf, manifest bytes.Buffer
 	w := zip.NewWriter(&buf)
-	p := Plan{Game: Endfield, Version: "1.0"}
-	for _, name := range []string{"Endfield.exe", member} {
+	p := Plan{Game: game, Version: "1.0"}
+	for _, name := range []string{fixtureExecutable(game), member} {
 		out, err := w.Create(name)
 		requireOK(t, err)
 		_, err = out.Write([]byte(name))
@@ -96,11 +124,19 @@ func TestUninstallNestedLink(t *testing.T) {
 	r, err := m.Install(t.Context(), p, nil)
 	requireOK(t, err)
 	requireOK(t, r.CleanupWarning)
+	return r, base
+}
+
+func TestUninstallNestedLink(t *testing.T) {
+	m := storageManager(t)
+	root := installationRoot(t, m, Endfield)
+	const member = "Endfield_Data/StreamingAssets/VFS/replaced.chk"
+	r, base := installNested(t, m, root, Endfield, member)
 	game := path.Join(base, "game")
 	dir := path.Join(game, "Endfield_Data")
 	requireOK(t, root.Rename(dir, dir+".saved"))
 	requireOK(t, root.Symlink("Endfield_Data.saved", dir))
-	err = m.Uninstall(t.Context(), r)
+	err := m.Uninstall(t.Context(), r)
 	if !errors.Is(err, ErrUninstallUnsafe) || errors.Is(err, ErrUninstallPending) {
 		t.Errorf("nested link passed preflight: %v", err)
 	}
@@ -116,13 +152,19 @@ func TestUninstallNestedLink(t *testing.T) {
 }
 
 func TestUninstallSameVersion(t *testing.T) {
-	for _, kind := range []string{"retained", "root-retry", "missing-old", "both-retained"} {
+	for _, kind := range []string{"retained", "root-retry", "missing-old", "both-retained", "nested-root-retry", "nested-save", "isolated-retry", "isolated-save", "manifest-retry", "marker-replaced"} {
 		t.Run(kind, func(t *testing.T) {
 			m := storageManager(t)
 			root := installationRoot(t, m, Arknights)
-			a, old := localPlan(t, root, Arknights, "1.0")
-			_, err := m.Install(t.Context(), a, nil)
-			requireOK(t, err)
+			var old string
+			if kind == "nested-root-retry" || kind == "nested-save" {
+				_, old = installNested(t, m, root, Arknights, "Arknights_Data/StreamingAssets/VFS/replaced.chk")
+			} else {
+				a, base := localPlan(t, root, Arknights, "1.0")
+				_, err := m.Install(t.Context(), a, nil)
+				requireOK(t, err)
+				old = base
+			}
 			b, pending := stageUninstallPlan(t, root, "1.0", "1.1")
 			requireOK(t, root.Mkdir("completed.json.tmp", 0700))
 			if _, err := m.Install(t.Context(), b, nil); err == nil {
@@ -138,22 +180,62 @@ func TestUninstallSameVersion(t *testing.T) {
 			} else {
 				requireOK(t, root.WriteFile(config, []byte("personal"), 0600))
 			}
+			var save string
 			if kind == "both-retained" {
-				requireOK(t, root.WriteFile(path.Join(old, "game/save.dat"), []byte("save"), 0600))
+				save = path.Join(old, "game/save.dat")
+				requireOK(t, root.WriteFile(save, []byte("save"), 0600))
 			}
-			if kind == "root-retry" {
-				release := protectPack(t, root, "completed.json")
+			marker := path.Join(old, "manifest.md5")
+			tmp := marker + ".tmp"
+			if kind != "retained" && kind != "missing-old" && kind != "both-retained" {
+				target := "completed.json"
+				switch kind {
+				case "isolated-retry", "isolated-save":
+					target = path.Join(old, "game/Arknights.exe")
+				case "manifest-retry", "marker-replaced":
+					target = path.Join(old, ownershipFile)
+				}
+				release := protectPack(t, root, target)
 				err = m.Uninstall(t.Context(), r)
 				release()
 				if !errors.Is(err, ErrUninstallPending) {
 					t.Fatal(err)
 				}
-				requireGone(t, root, path.Join(old, "completed.json"))
+				if kind == "isolated-retry" || kind == "isolated-save" {
+					dir := path.Join(path.Dir(target), cleanupPrefix+rand.Text())
+					requireOK(t, root.Mkdir(dir, 0700))
+					requireOK(t, root.Rename(target, path.Join(dir, rand.Text())))
+					if kind == "isolated-save" {
+						save = path.Join(dir, "save.dat")
+					}
+				} else {
+					requireGone(t, root, path.Join(old, "completed.json"))
+				}
+				if kind == "nested-save" {
+					save = path.Join(old, "game/Arknights_Data/StreamingAssets/VFS/save.dat")
+				}
+				if save != "" {
+					requireOK(t, root.WriteFile(save, []byte("save"), 0600))
+				}
+				if kind == "manifest-retry" {
+					requireOK(t, root.WriteFile(tmp, []byte("do not overwrite"), 0600))
+				}
 				requireGone(t, root, path.Join(active, "completed.json"))
 				r, err = New(m.root).LoadRecord(Arknights)
 				if !errors.Is(err, ErrUninstallPending) {
 					t.Fatal(err)
 				}
+			}
+			if kind == "marker-replaced" {
+				requireOK(t, root.Rename(marker, "original"))
+				requireOK(t, root.WriteFile(marker, []byte("unrelated"), 0600))
+				err = New(m.root).Uninstall(t.Context(), r)
+				if !errors.Is(err, ErrStorageChanged) || !errors.Is(err, ErrUninstallPending) {
+					t.Fatalf("accepted a foreign marker: %v", err)
+				}
+				requireBytes(t, root, marker, "unrelated")
+				requireOK(t, root.Rename(marker, "foreign"))
+				requireOK(t, root.Rename("original", marker))
 			}
 			requireOK(t, New(m.root).Uninstall(t.Context(), r))
 			requireGone(t, root, path.Join(active, "game/Arknights.exe"))
@@ -163,11 +245,11 @@ func TestUninstallSameVersion(t *testing.T) {
 				requireBytes(t, root, path.Join(old, "game/config.ini"), "settings")
 			} else {
 				requireBytes(t, root, config, "personal")
-				if kind == "both-retained" {
+				if save != "" {
 					if _, err := prepareVersion(root, c); !errors.Is(err, ErrUninstallUnsafe) {
 						t.Fatalf("unsafe slot reuse: %v", err)
 					}
-					requireBytes(t, root, path.Join(old, "game/save.dat"), "save")
+					requireBytes(t, root, save, "save")
 				} else {
 					fresh, dest := stageUninstallPlan(t, root, "1.0", "1.2")
 					if dest != old {
@@ -179,6 +261,9 @@ func TestUninstallSameVersion(t *testing.T) {
 					requireProof(t, root, dest, "Arknights.exe", "config.ini")
 					requireOK(t, New(m.root).Uninstall(t.Context(), r))
 					requireBytes(t, root, config, "personal")
+					if kind == "manifest-retry" {
+						requireBytes(t, root, tmp, "do not overwrite")
+					}
 				}
 			}
 			requireBytes(t, root, path.Join(pending, "game/Arknights.exe"), "arknights 1.1")
