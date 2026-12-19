@@ -207,6 +207,66 @@ func TestStorageBusyBeforeInstallLock(t *testing.T) {
 	}
 }
 
+// Cancel at the first cancellation check after the first volume disappears.
+type cancelAfterRemoval struct {
+	context.Context
+	cancel context.CancelFunc
+	root   *os.Root
+	name   string
+}
+
+func (c cancelAfterRemoval) Err() error {
+	if _, err := c.root.Lstat(c.name); errors.Is(err, os.ErrNotExist) {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestStorageCancelAfterRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		remaining int
+		wantErr   error
+	}{
+		{"empty tail", 0, nil},
+		{"another target", 1, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := storageManager(t)
+			root := installationRoot(t, m, Arknights)
+			plan, base := localPlan(t, root, Arknights, "1.0")
+			first, second := packName(base, 0), packName(base, 1)
+			unlocks := []func(){protectPack(t, root, first)}
+			if tc.remaining != 0 {
+				unlocks = append(unlocks, protectPack(t, root, second))
+			}
+			record, err := m.Install(t.Context(), plan, nil)
+			requireOK(t, err)
+			if !errors.Is(record.CleanupWarning, syscall.EPERM) {
+				t.Fatal(record.CleanupWarning)
+			}
+			for _, unlock := range unlocks {
+				unlock()
+			}
+			if tc.remaining == 0 {
+				requireGone(t, root, second)
+			}
+			s := scanTestStorage(t, m)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := s.CleanChannel(cancelAfterRemoval{ctx, cancel, root, first}, Arknights)
+			if result.Removed != 1 || result.Remaining != tc.remaining || !errors.Is(result.Err, tc.wantErr) {
+				t.Fatalf("cleanup: %+v", result)
+			}
+			requireGone(t, root, first)
+			if tc.remaining != 0 {
+				_, err := root.Lstat(second)
+				requireOK(t, err)
+			}
+		})
+	}
+}
+
 func TestStorageOccupied(t *testing.T) {
 	m := storageManager(t)
 	root, _ := retainedInstall(t, m, Arknights, true)

@@ -465,14 +465,14 @@ func (s *storageCandidate) clean(ctx context.Context, c *storageChannel, result 
 	}
 	var failures error
 	for i := range s.receipt.Volumes {
-		if err := ctx.Err(); err != nil {
-			failures = errors.Join(failures, err)
-			break
-		}
 		full := s.volumeName(i)
 		v := s.volumes[full]
 		if v == nil {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			failures = errors.Join(failures, err)
+			break
 		}
 		name := strings.TrimPrefix(full, dir+"/")
 		info, err := cache.Lstat(name)
