@@ -168,35 +168,12 @@ func checkVersionRecord(root *os.Root, record Record) error {
 	return nil
 }
 
-// Historical versions need independent proof of activation before use here.
-func versionStorage(ctx context.Context, c *storageChannel, record Record) (*storageCandidate, error) {
-	root := c.root
-	base := recordBase(record)
-	if record.Game != c.game {
-		return nil, ErrStorageChanged
-	}
-	if err := checkVersionRecord(root, record); err != nil {
-		return nil, err
-	}
-	s := &storageCandidate{record: record, parent: c.parent, files: map[string]verifiedVolume{}, cacheBase: base, volumes: map[string]*verifiedVolume{}}
-	for _, name := range []string{".", ".lock", ".gryph-download.json", "completed.json", "versions", base, path.Join(base, "completed.json"), path.Join(base, "manifest.md5"), path.Join(base, "game")} {
-		if err := s.remember(root, name); err != nil {
-			return nil, errors.Join(ErrStorageChanged, err)
-		}
-	}
-	lock, err := c.lock.Stat()
-	if err != nil {
-		return nil, errors.Join(ErrStorageChanged, err)
-	}
-	if identifyVolume(lock, "") != s.files[".lock"] {
-		return nil, ErrStorageChanged
-	}
-	receipt := record.Receipt
-	s.cutoff = record.installationCutoff()
+func (s *storageCandidate) loadReceipt(root *os.Root) (*volumeReceipt, error) {
+	receipt := s.record.Receipt
 	if receipt == nil {
 		// Reopen a legacy group after a partial cleanup without changing either
 		// launcher completion record or treating a truncated archive as complete.
-		name := path.Join(base, legacyReceiptFile)
+		name := path.Join(recordBase(s.record), legacyReceiptFile)
 		if err := s.remember(root, name); err == nil {
 			if s.files[name].Size > metadataLimit {
 				return nil, ErrStorageChanged
@@ -213,13 +190,13 @@ func versionStorage(ctx context.Context, c *storageChannel, record Record) (*sto
 			saved.Receipt = nil
 			// A verified switch back to the same directory and manifest
 			// republishes completed.json with a new activation time.
-			if saved.CompletedAt.IsZero() || saved.CompletedAt.After(record.CompletedAt) {
+			if saved.CompletedAt.IsZero() || saved.CompletedAt.After(s.record.CompletedAt) {
 				return nil, ErrStorageChanged
 			}
 			s.cutoff = min(s.cutoff, saved.installationCutoff())
-			saved.InstalledNS = record.InstalledNS
-			saved.CompletedAt = record.CompletedAt
-			if receipt == nil || saved != record {
+			saved.InstalledNS = s.record.InstalledNS
+			saved.CompletedAt = s.record.CompletedAt
+			if receipt == nil || saved != s.record {
 				return nil, ErrStorageChanged
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -227,18 +204,51 @@ func versionStorage(ctx context.Context, c *storageChannel, record Record) (*sto
 		}
 	}
 	if receipt == nil {
+		return nil, nil
+	}
+	if len(receipt.Volumes) == 0 {
+		return nil, ErrStorageChanged
+	}
+	if receipt.Differential != "" && (!validMD5(receipt.Differential) || volumeGroupID(receipt.Volumes) != receipt.Differential) {
+		return nil, ErrStorageChanged
+	}
+	return receipt, nil
+}
+
+// Historical versions need independent proof of activation before use here.
+func versionStorage(ctx context.Context, c *storageChannel, record Record) (*storageCandidate, error) {
+	root := c.root
+	base := recordBase(record)
+	if record.Game != c.game {
+		return nil, ErrStorageChanged
+	}
+	if err := checkVersionRecord(root, record); err != nil {
+		return nil, err
+	}
+	s := &storageCandidate{record: record, parent: c.parent, files: map[string]verifiedVolume{}, cacheBase: base, volumes: map[string]*verifiedVolume{}, cutoff: record.installationCutoff()}
+	for _, name := range []string{".", ".lock", ".gryph-download.json", "completed.json", "versions", base, path.Join(base, "completed.json"), path.Join(base, "manifest.md5"), path.Join(base, "game")} {
+		if err := s.remember(root, name); err != nil {
+			return nil, errors.Join(ErrStorageChanged, err)
+		}
+	}
+	lock, err := c.lock.Stat()
+	if err != nil {
+		return nil, errors.Join(ErrStorageChanged, err)
+	}
+	if identifyVolume(lock, "") != s.files[".lock"] {
+		return nil, ErrStorageChanged
+	}
+	receipt, err := s.loadReceipt(root)
+	if err != nil {
+		return nil, err
+	}
+	if receipt == nil {
 		if err := s.discoverLegacy(ctx, root); err != nil {
 			return nil, err
 		}
 	} else {
-		if len(receipt.Volumes) == 0 {
-			return nil, ErrStorageChanged
-		}
 		s.receipt = volumeReceipt{Differential: receipt.Differential, Volumes: slices.Clone(receipt.Volumes)}
 		if receipt.Differential != "" {
-			if !validMD5(receipt.Differential) || volumeGroupID(receipt.Volumes) != receipt.Differential {
-				return nil, ErrStorageChanged
-			}
 			s.cacheBase = path.Join(base, "differential-"+receipt.Differential)
 		}
 		if err := checkDirs(root, path.Join(s.cacheBase, "cache")); err != nil {

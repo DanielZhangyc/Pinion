@@ -8,6 +8,7 @@ import (
 	"path"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestUninstallChannel(t *testing.T) {
@@ -352,6 +353,20 @@ func TestUninstallHistory(t *testing.T) {
 	requireProof(t, root, pending, "Arknights.exe")
 }
 
+func legacyUninstallPatch(t *testing.T, m *Manager) (*os.Root, string, string) {
+	t.Helper()
+	root, base, cache := retainedPatch(t, m, false)
+	requireOK(t, root.Remove("versions/1.0/"+ownershipFile))
+	data, err := root.ReadFile("versions/1.0/completed.json")
+	requireOK(t, err)
+	var old Record
+	requireOK(t, json.Unmarshal(data, &old))
+	legacyRecordsOnly, err := json.Marshal(Record{Game: old.Game, Version: old.Version, Directory: old.Directory, ManifestMD5: old.ManifestMD5, CompletedAt: old.CompletedAt})
+	requireOK(t, err)
+	requireOK(t, atomicWrite(root, "versions/1.0/completed.json", legacyRecordsOnly))
+	return root, base, cache
+}
+
 func TestUninstallLegacy(t *testing.T) {
 	for _, kind := range []string{"full", "patch", "full-cleaned", "patch-cleaned"} {
 		t.Run(kind, func(t *testing.T) {
@@ -361,15 +376,7 @@ func TestUninstallLegacy(t *testing.T) {
 			game := Arknights
 			if kind == "patch" || kind == "patch-cleaned" {
 				game = Endfield
-				root, base, cache = retainedPatch(t, m, false)
-				requireOK(t, root.Remove("versions/1.0/"+ownershipFile))
-				data, err := root.ReadFile("versions/1.0/completed.json")
-				requireOK(t, err)
-				var old Record
-				requireOK(t, json.Unmarshal(data, &old))
-				legacyRecordsOnly, err := json.Marshal(Record{Game: old.Game, Version: old.Version, Directory: old.Directory, ManifestMD5: old.ManifestMD5, CompletedAt: old.CompletedAt})
-				requireOK(t, err)
-				requireOK(t, atomicWrite(root, "versions/1.0/completed.json", legacyRecordsOnly))
+				root, base, cache = legacyUninstallPatch(t, m)
 			} else {
 				root, base = retainedInstall(t, m, game, true)
 				cache = base
@@ -398,8 +405,95 @@ func TestUninstallLegacy(t *testing.T) {
 	}
 }
 
+func TestUninstallStandaloneReceipt(t *testing.T) {
+	for _, mode := range []string{"patch", "no-cache", "full", "manifest", "group", "target", "replaced-target", "replaced-program"} {
+		t.Run(mode, func(t *testing.T) {
+			m := storageManager(t)
+			var root *os.Root
+			var base, cache string
+			if mode == "full" {
+				root, base = retainedInstall(t, m, Endfield, true)
+				cache = base
+			} else {
+				root, base, cache = legacyUninstallPatch(t, m)
+			}
+			requireOK(t, root.Remove(path.Join(base, ownershipFile)))
+			// v0.4.1 stored only a verified volume list before removing the
+			// packs. Neither completion record carried an ownership digest.
+			c, s := cacheCandidate(t, m, Endfield)
+			requireOK(t, s.verifyVolumes(t.Context(), root))
+			requireOK(t, s.saveLegacyReceipt(root))
+			n, err := s.removeVolumes(t.Context(), root)
+			requireOK(t, err)
+			if n != 2 || s.record.Receipt != nil || s.record.InstalledNS != 0 || s.receipt.Ownership != "" {
+				t.Fatal("expected a cleaned pre-upgrade installation")
+			}
+			requireOK(t, syscall.Flock(int(c.lock.Fd()), syscall.LOCK_UN))
+			requireGone(t, root, path.Join(base, legacyReceiptFile+".sha256"))
+			requireGone(t, root, path.Join(base, ownershipFile))
+			exe := path.Join(base, "game/Endfield.exe")
+			target := path.Join(base, "target-game_files")
+			name := path.Join(base, legacyReceiptFile)
+			switch mode {
+			case "no-cache":
+				requireOK(t, root.Remove(path.Join(cache, "cache")))
+			case "manifest", "group":
+				raw, err := root.ReadFile(name)
+				requireOK(t, err)
+				var saved Record
+				requireOK(t, json.Unmarshal(raw, &saved))
+				if mode == "manifest" {
+					saved.ManifestMD5 = sumMD5([]byte("other"))
+				} else {
+					saved.Receipt.Differential = sumMD5([]byte("other"))
+				}
+				raw, err = json.Marshal(saved)
+				requireOK(t, err)
+				requireOK(t, atomicWrite(root, name, raw))
+			case "target":
+				requireOK(t, root.WriteFile(target, []byte("unknown"), 0600))
+			case "replaced-target", "replaced-program":
+				file := target
+				if mode == "replaced-program" {
+					file = exe
+				}
+				raw, err := root.ReadFile(file)
+				requireOK(t, err)
+				requireOK(t, root.WriteFile("incoming", raw, 0600))
+				requireOK(t, root.Rename("incoming", file))
+				// Reactivation can refresh both records after the replacement.
+				r := s.record
+				r.CompletedAt = time.Now().UTC()
+				legacyRecords(t, root, r)
+			}
+			r, err := New(m.root).LoadRecord(Endfield)
+			requireOK(t, err)
+			raw, err := root.ReadFile(name)
+			requireOK(t, err)
+			err = New(m.root).Uninstall(t.Context(), r)
+			if mode != "patch" && mode != "no-cache" {
+				if !errors.Is(err, ErrUninstallUnsafe) || errors.Is(err, ErrUninstallPending) {
+					t.Fatal(err)
+				}
+				requireBytes(t, root, name, string(raw))
+				requireGone(t, root, path.Join(base, ownershipFile))
+				requireBytes(t, root, exe, string(Endfield)+" "+r.Version)
+				_, err = New(m.root).LoadRecord(Endfield)
+				requireOK(t, err)
+				return
+			}
+			requireOK(t, err)
+			for _, file := range []string{"completed.json", exe, target, name, name + ".sha256", path.Join(base, ownershipFile)} {
+				requireGone(t, root, file)
+			}
+			requireBytes(t, root, path.Join(base, "game/game_files"), "")
+			requireBytes(t, root, "versions/1.0/game/Endfield.exe", "endfield 1.0")
+		})
+	}
+}
+
 func TestUninstallPatchTarget(t *testing.T) {
-	for _, mode := range []string{"receipt", "changed", "full-source"} {
+	for _, mode := range []string{"receipt", "changed", "full-source", "lowercase", "lowercase-replaced"} {
 		t.Run(mode, func(t *testing.T) {
 			m := storageManager(t)
 			root := installationRoot(t, m, Endfield)
@@ -407,10 +501,21 @@ func TestUninstallPatchTarget(t *testing.T) {
 			old, err := m.Install(t.Context(), p, nil)
 			requireOK(t, err)
 			pp := &patchPlan{oldVersion: old.Version, oldManifest: old.ManifestMD5}
-			patch, base := splitPlan(t, root, Endfield, "2.0", pp, true)
+			program := fixtureExecutable(Endfield)
+			lowercase := mode == "lowercase" || mode == "lowercase-replaced"
+			if lowercase {
+				program = "endfield.exe"
+			}
+			patch, base := splitPlanExecutable(t, root, Endfield, "2.0", pp, true, program)
 			cache := patchCacheBase(base, pp)
 			for _, dir := range []string{"game", "patch-staging"} {
 				requireOK(t, makeDirs(root, path.Join(base, dir)))
+			}
+			exe := path.Join(base, "game/Endfield.exe")
+			_, probeErr := root.Lstat(path.Join(base, "GAME"))
+			distinct := lowercase && errors.Is(probeErr, os.ErrNotExist)
+			if distinct {
+				requireOK(t, root.WriteFile(exe, []byte("endfield 2.0"), 0600))
 			}
 			lock, err := root.Open(".lock")
 			requireOK(t, err)
@@ -421,8 +526,24 @@ func TestUninstallPatchTarget(t *testing.T) {
 				requireOK(t, m.fetchVolume(t.Context(), root, pack, packName(cache, i), &receipt.Volumes[i], nil))
 			}
 			r, err := applyPatch(t.Context(), root, patch, base, old, receipt, func(string, string, int64, int64) {})
+			if distinct {
+				if !errors.Is(err, ErrStorageChanged) {
+					t.Fatalf("activated distinct executable: %v", err)
+				}
+				requireBytes(t, root, exe, "endfield 2.0")
+				return
+			}
 			requireOK(t, err)
 			requireOK(t, lock.Close())
+			if lowercase {
+				canonical, err := root.Lstat(exe)
+				requireOK(t, err)
+				actual, err := root.Lstat(path.Join(base, "game", program))
+				requireOK(t, err)
+				if !os.SameFile(canonical, actual) {
+					t.Fatal("different executable")
+				}
+			}
 			for i := range patch.Packs {
 				requireGone(t, root, packName(cache, i))
 			}
@@ -440,11 +561,16 @@ func TestUninstallPatchTarget(t *testing.T) {
 			if mode == "changed" {
 				requireOK(t, root.WriteFile(target, []byte("unknown"), 0600))
 			}
+			if mode == "lowercase-replaced" {
+				raw, err := root.ReadFile(path.Join(base, "game", program))
+				requireOK(t, err)
+				requireOK(t, root.WriteFile("incoming", raw, 0600))
+				requireOK(t, root.Rename("incoming", path.Join(base, "game", program)))
+			}
 			r, err = New(m.root).LoadRecord(Endfield)
 			requireOK(t, err)
 			err = New(m.root).Uninstall(t.Context(), r)
-			exe := path.Join(base, "game/Endfield.exe")
-			if mode != "receipt" {
+			if mode != "receipt" && mode != "lowercase" {
 				if !errors.Is(err, ErrUninstallUnsafe) {
 					t.Fatal(err)
 				}

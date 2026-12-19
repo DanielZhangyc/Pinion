@@ -45,8 +45,13 @@ func fixtureExecutable(game GameID) string {
 
 func splitPlan(t *testing.T, root *os.Root, game GameID, version string, pp *patchPlan, blankPackageLine bool) (Plan, string) {
 	t.Helper()
+	return splitPlanExecutable(t, root, game, version, pp, blankPackageLine, fixtureExecutable(game))
+}
+
+func splitPlanExecutable(t *testing.T, root *os.Root, game GameID, version string, pp *patchPlan, blankPackageLine bool, executable string) (Plan, string) {
+	t.Helper()
 	payload := []byte(string(game) + " " + version)
-	file := File{Path: fixtureExecutable(game), Size: int64(len(payload)), MD5: sumMD5(payload)}
+	file := File{Path: executable, Size: int64(len(payload)), MD5: sumMD5(payload)}
 	files := []File{file}
 	manifest, err := json.Marshal(file)
 	requireOK(t, err)

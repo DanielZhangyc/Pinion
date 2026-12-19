@@ -309,6 +309,23 @@ func TestOwnershipPatchRecovery(t *testing.T) {
 				if _, ok := files["Endfield.exe"]; ok {
 					t.Fatal("claimed preexisting patch target")
 				}
+				if err := New(m.root).Uninstall(t.Context(), r); !errors.Is(err, ErrUninstallUnsafe) {
+					t.Fatalf("unproven active program: %v", err)
+				}
+				next, dir := localPlan(t, root, Endfield, "3.0")
+				_, err = m.Install(t.Context(), next, nil)
+				requireOK(t, err)
+				current, err := New(m.root).LoadRecord(Endfield)
+				requireOK(t, err)
+				requireOK(t, New(m.root).Uninstall(t.Context(), current))
+				requireGone(t, root, "completed.json")
+				requireGone(t, root, path.Join(dir, "game/Endfield.exe"))
+				requireGone(t, root, "versions/1.0/game/Endfield.exe")
+				requireBytes(t, root, path.Join(base, "game/Endfield.exe"), "endfield 2.0")
+				requireBytes(t, root, path.Join(base, "game/game_files"), "")
+				requireOK(t, verifyFile(t.Context(), root, packName(cache, 1), p.Packs[1].Size, p.Packs[1].MD5))
+				_, err = loadOwnership(root, r)
+				requireOK(t, err)
 				return
 			}
 			count := 2

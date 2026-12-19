@@ -242,8 +242,7 @@ func (p *uninstallPlan) collect(ctx context.Context, c *storageChannel, active R
 			// An interrupted first maintenance pass left evidence of
 			// activation only. Require the original archive proof as well.
 			if err := recoverUninstallProof(ctx, c, old); err != nil {
-				if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrStorageChanged) ||
-					errors.Is(err, ErrChecksum) || errors.Is(err, ErrUninstallUnsafe) {
+				if ctx.Err() == nil && isHistoricalUnproven(err) {
 					return nil
 				}
 				return err
@@ -251,11 +250,25 @@ func (p *uninstallPlan) collect(ctx context.Context, c *storageChannel, active R
 			var err error
 			files, err = loadOwnership(root, old)
 			if err != nil {
+				if ctx.Err() == nil && isHistoricalUnproven(err) {
+					return nil
+				}
 				return err
 			}
 		}
-		return p.addVersion(ctx, root, old, files)
+		if err := p.addVersion(ctx, root, old, files); err != nil {
+			if ctx.Err() == nil && isHistoricalUnproven(err) {
+				return nil
+			}
+			return err
+		}
+		return nil
 	})
+}
+
+func isHistoricalUnproven(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrStorageChanged) ||
+		errors.Is(err, ErrChecksum) || errors.Is(err, ErrUninstallUnsafe)
 }
 
 func visitActivated(ctx context.Context, c *storageChannel, active Record, visit func(Record, installedFiles) error) error {
@@ -328,10 +341,15 @@ func recoverUninstallProof(ctx context.Context, c *storageChannel, r Record) err
 	// Older differential installs can retain the authenticated target
 	// manifest after all volumes are gone. Without the patch receipt the
 	// same path may be debris from a failed patch followed by a full install.
-	if r.Receipt == nil || r.Receipt.Differential == "" || r.Receipt.Ownership != "" {
+	source = &storageCandidate{record: r, cutoff: r.installationCutoff(), files: make(map[string]verifiedVolume), verified: make(installedFiles)}
+	receipt, err := source.loadReceipt(c.root)
+	if err != nil {
+		return err
+	}
+	if receipt == nil || receipt.Differential == "" || receipt.Ownership != "" {
 		return ErrUninstallUnsafe
 	}
-	source = &storageCandidate{record: r, receipt: *r.Receipt, cutoff: r.installationCutoff(), files: make(map[string]verifiedVolume), verified: make(installedFiles)}
+	source.receipt = volumeReceipt{Differential: receipt.Differential, Volumes: slices.Clone(receipt.Volumes)}
 	target := path.Join(recordBase(r), "target-game_files")
 	if err := source.remember(c.root, target); err != nil {
 		return err
@@ -353,11 +371,6 @@ func (p *uninstallPlan) addVersion(ctx context.Context, root *os.Root, r Record,
 		return ErrUninstallUnsafe
 	}
 	if _, err := matchedFile(ctx, root, path.Join(base, "game", exe), stamp); err != nil {
-		// A damaged historical copy is not a removal target. The active
-		// installation, collected first, still requires a verified program.
-		if len(p.Versions) != 0 && errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
 		return err
 	}
 	info, err := root.Lstat(base)
@@ -366,6 +379,7 @@ func (p *uninstallPlan) addVersion(ctx context.Context, root *os.Root, r Record,
 	}
 	v := uninstallVersion{Record: r, Directory: idOf(info).inode, Metadata: make(map[string]verifiedVolume), GameDirs: make(map[string]uint64)}
 	names := []string{"completed.json", ownershipFile, "manifest.md5"}
+	cutoff := r.installationCutoff()
 	receipt := r.Receipt
 	if receipt == nil || receipt.Ownership == "" {
 		names = append(names, legacyReceiptFile)
@@ -378,9 +392,10 @@ func (p *uninstallPlan) addVersion(ctx context.Context, root *os.Root, r Record,
 			return err
 		}
 		receipt = saved.Receipt
-		if receipt == nil {
+		if receipt == nil || saved.CompletedAt.IsZero() || saved.CompletedAt.After(r.CompletedAt) {
 			return ErrUninstallUnsafe
 		}
+		cutoff = min(cutoff, saved.installationCutoff())
 		if receipt.Ownership == "" {
 			names = append(names, legacyReceiptFile+".sha256")
 		}
@@ -420,10 +435,16 @@ func (p *uninstallPlan) addVersion(ctx context.Context, root *os.Root, r Record,
 			return errors.Join(ErrUninstallUnsafe, err)
 		}
 		opened, digest, err := hashRegular(ctx, root, full, info.Size())
-		if err != nil || !os.SameFile(opened, info) {
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return errors.Join(ErrStorageChanged, err)
 		}
-		if name == "target-game_files" && (digest != r.ManifestMD5 || identifyVolume(opened, "").Changed > r.installationCutoff()) {
+		if !os.SameFile(opened, info) {
+			return ErrStorageChanged
+		}
+		if name == "target-game_files" && (digest != r.ManifestMD5 || identifyVolume(opened, "").Changed > cutoff) {
 			return ErrUninstallUnsafe
 		}
 		v.Metadata[name] = identifyVolume(opened, digest)

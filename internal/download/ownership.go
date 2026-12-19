@@ -538,8 +538,13 @@ func (s *storageCandidate) preserveOwnership(root *os.Root) error {
 		return err
 	}
 	base := recordBase(s.record)
-	if _, ok := s.files[path.Join(base, legacyReceiptFile)]; ok {
-		saved, err := root.ReadFile(path.Join(base, legacyReceiptFile))
+	if stamp, ok := s.files[path.Join(base, legacyReceiptFile)]; ok {
+		name := path.Join(base, legacyReceiptFile)
+		info, err := root.Lstat(name)
+		if err != nil || !singleRegular(info) || identifyVolume(info, "") != stamp {
+			return errors.Join(ErrStorageChanged, err)
+		}
+		saved, err := root.ReadFile(name)
 		if err != nil {
 			return err
 		}

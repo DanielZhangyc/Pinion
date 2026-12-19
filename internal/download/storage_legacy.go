@@ -249,8 +249,26 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 			return err
 		}
 	}
-	if _, ok := target[storageExecutable(s.record.Game)]; !ok {
-		return ErrStorageChanged
+	exe := storageExecutable(s.record.Game)
+	if _, ok := target[exe]; !ok {
+		found := false
+		for _, f := range files {
+			if !strings.EqualFold(f.Path, exe) {
+				continue
+			}
+			same, err := sameMember(root, base, exe, s.verified[f.Path])
+			if err != nil {
+				return err
+			}
+			if !same {
+				return ErrStorageChanged
+			}
+			found = true
+			break
+		}
+		if !found {
+			return ErrStorageChanged
+		}
 	}
 	if zr == nil {
 		return nil
