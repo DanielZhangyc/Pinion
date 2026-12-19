@@ -9,11 +9,14 @@ import (
 	"syscall"
 )
 
-// Only the ordered identities are persisted. Signed URLs, passwords and
-// caller-supplied paths are never needed to recognize remaining volumes.
+// Keep the ownership digest small in the two frequently read records.
+// Signed URLs and passwords never enter either record.
 type volumeReceipt struct {
-	Differential string           `json:"differential,omitempty"`
-	Volumes      []verifiedVolume `json:"volumes"`
+	Ownership    string            `json:"ownership_sha256,omitempty"`
+	Excluded     []string          `json:"unowned,omitempty"`
+	Aliases      map[string]string `json:"archive_aliases,omitempty"`
+	Differential string            `json:"differential,omitempty"`
+	Volumes      []verifiedVolume  `json:"volumes"`
 }
 
 type verifiedVolume struct {

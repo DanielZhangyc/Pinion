@@ -91,8 +91,8 @@ func (s *storageCandidate) discoverLegacy(ctx context.Context, root *os.Root) er
 			return err
 		}
 		st := identifyVolume(info, "")
-		if !singleRegular(info) || info.Size() <= 0 || info.Size() > 2<<30 || info.ModTime().After(s.record.CompletedAt) ||
-			info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > s.record.CompletedAt.UnixNano() {
+		if !singleRegular(info) || info.Size() <= 0 || info.Size() > 2<<30 || info.ModTime().UnixNano() > s.cutoff ||
+			info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > s.cutoff {
 			return ErrStorageChanged
 		}
 		s.receipt.Volumes[i] = st
@@ -120,6 +120,9 @@ func readStorageDir(root *os.Root, name string) ([]os.DirEntry, error) {
 }
 
 func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root, deep bool) (err error) {
+	if deep {
+		s.verified = make(installedFiles)
+	}
 	a := &localArchive{root: root, base: s.cacheBase}
 	var size int64
 	for _, v := range s.receipt.Volumes {
@@ -144,7 +147,7 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 	if _, err := inspectArchive(zr); err != nil {
 		return err
 	}
-	members := make(map[string]bool, len(zr.File))
+	members := make(map[string]string, len(zr.File))
 	// Bound preview I/O even for very large installations. Confirmation
 	// checks every entry, including files too large for this budget.
 	budget := metadataLimit
@@ -169,8 +172,18 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 		if s.files[dest].Size != int64(f.UncompressedSize64) {
 			return ErrStorageChanged
 		}
-		members[dest] = true
-		if deep || int64(f.UncompressedSize64) <= budget {
+		members[strings.ToLower(dest)] = dest
+		if deep {
+			file, err := archiveIdentity(ctx, f, name)
+			if err != nil {
+				return err
+			}
+			if err := s.verified.verify(ctx, root, base, file); err != nil {
+				return err
+			}
+			continue
+		}
+		if int64(f.UncompressedSize64) <= budget {
 			budget -= int64(f.UncompressedSize64)
 			// Reading through EOF checks the compressed data and CRC. Independently
 			// require the installed file to match the same directory entry.
@@ -191,9 +204,30 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 			}
 		}
 	}
+	if s.record.Receipt != nil && s.record.Receipt.Ownership != "" {
+		// The committed proof digest authenticates the exact set. An unrelated
+		// pre-existing file outside that set cannot invalidate it.
+		return nil
+	}
 	game := path.Join(base, "game")
-	if len(members) < 2 || !members[path.Join(game, storageExecutable(s.record.Game))] {
+	exe := storageExecutable(s.record.Game)
+	entry := members[strings.ToLower(path.Join(game, exe))]
+	if len(members) < 2 || entry == "" {
 		return ErrStorageChanged
+	}
+	if entry != path.Join(game, exe) {
+		same, err := sameMember(root, base, exe, s.files[entry])
+		if err != nil {
+			return err
+		}
+		if !same {
+			return ErrStorageChanged
+		}
+		if deep {
+			name := path.Base(entry)
+			s.verified[exe] = s.verified[name]
+			delete(s.verified, name)
+		}
 	}
 	// A backup of a subset can match every archived CRC. Require the reverse
 	// association too, excluding files created by the game after completion.
@@ -204,14 +238,18 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !d.Type().IsRegular() || members[name] {
+		member := members[strings.ToLower(name)]
+		if !d.Type().IsRegular() || member == name {
 			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		if info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() <= s.record.CompletedAt.UnixNano() {
+		if member != "" && singleRegular(info) && identifyVolume(info, "") == s.files[member] {
+			return nil
+		}
+		if info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() <= s.cutoff {
 			return ErrStorageChanged
 		}
 		return nil
@@ -223,6 +261,9 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 	manifest, err := root.ReadFile(path.Join(base, "target-game_files"))
 	if err != nil {
 		return err
+	}
+	if sumMD5(manifest) != s.record.ManifestMD5 {
+		return ErrStorageChanged
 	}
 	files, err := decodeManifest(manifest)
 	if err != nil {
@@ -247,13 +288,16 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 		target[f.Path] = f
 		if deep || f.Size <= budget {
 			budget -= f.Size
-			if err := verifyFile(ctx, root, name, f.Size, f.MD5); err != nil {
+			if err := s.verified.verify(ctx, root, base, f); err != nil {
 				return err
 			}
 		}
 	}
 	if _, ok := target[storageExecutable(s.record.Game)]; !ok {
 		return ErrStorageChanged
+	}
+	if zr == nil {
+		return nil
 	}
 	sidecars := 0
 	for _, f := range zr.File {
@@ -278,6 +322,25 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 				return ErrStorageChanged
 			}
 		}
+		if deep && f.Flags&1 == 0 {
+			file, err := archiveIdentity(ctx, f, f.Name)
+			if err != nil {
+				return err
+			}
+			if err := s.verified.verify(ctx, root, base, file); err != nil {
+				return err
+			}
+		} else if deep && s.record.Receipt != nil && s.record.Receipt.Ownership != "" {
+			// Encrypted metadata cannot be decrypted offline without the ZIP
+			// password. Only the committed whole-proof digest may admit it.
+			info, digest, err := hashRegular(ctx, root, name, s.files[name].Size)
+			if err != nil {
+				return err
+			}
+			if singleRegular(info) {
+				s.verified[f.Name] = identifyVolume(info, digest)
+			}
+		}
 		sidecars++
 	}
 	if sidecars != 2 {
@@ -300,7 +363,7 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 	}
 	for _, f := range replacements {
 		if f.Path == "game_files" {
-			if err := verifyFile(ctx, root, path.Join(base, "game/game_files"), f.Size, f.MD5); err != nil {
+			if err := s.verified.verify(ctx, root, base, f); err != nil {
 				return err
 			}
 		} else if expected, ok := target[f.Path]; !ok || f != expected {
