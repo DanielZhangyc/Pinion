@@ -99,6 +99,8 @@ type Record struct {
 	// CleanupWarning is transient. Both completion records are committed even
 	// when some verified downloads could not be removed.
 	CleanupWarning error `json:"-"`
+	// Retain the actual channel and root record seen at selection time.
+	binding uninstallBinding
 }
 
 type Manager struct {
@@ -517,11 +519,22 @@ func (m *Manager) LoadRecord(game GameID) (Record, error) {
 		return record, err
 	}
 	defer gr.Close()
-	return loadRecord(gr, game)
+	record, err = loadRecord(gr, game)
+	if err == nil {
+		record.binding, err = bindInstallation(gr, record)
+	}
+	return record, err
 }
 
 func loadRecord(gr *os.Root, game GameID) (Record, error) {
 	var record Record
+	if pending, err := readUninstall(gr, game); err != nil {
+		return record, err
+	} else if pending != nil {
+		record = pending.Versions[0].Record
+		record.binding = pending.Binding
+		return record, ErrUninstallPending
+	}
 	if err := regular(gr, "completed.json"); err != nil {
 		return record, err
 	}
@@ -595,6 +608,9 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	installed, err := loadRecord(gr, plan.Game)
 	if err != nil {
+		if errors.Is(err, ErrUninstallPending) || errors.Is(err, ErrUninstallUnsafe) {
+			return record, err
+		}
 		// Missing game files or metadata in a recorded installation are damage,
 		// not permission to overwrite the directory referenced by that record.
 		if _, statErr := gr.Lstat("completed.json"); !errors.Is(statErr, os.ErrNotExist) {
@@ -608,6 +624,10 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 		// Never repair in place while completed.json points at this directory.
 		// An already-installed identity must still pass the full manifest check.
 		if err := verifyPlan(ctx, gr, plan, recordBase(installed), emit); err != nil {
+			return record, err
+		}
+		installed.binding, err = bindInstallation(gr, installed)
+		if err != nil {
 			return record, err
 		}
 		emit(StageCompleted, "", plan.DownloadBytes, plan.DownloadBytes)
@@ -827,6 +847,8 @@ func commitRecord(ctx context.Context, root *os.Root, plan Plan, base string, re
 	} else if written != nil {
 		record.CleanupWarning = receipt.removeVerified(root, base)
 	}
+	record.binding, err = bindInstallation(root, record)
+	record.CleanupWarning = errors.Join(record.CleanupWarning, err)
 	emit(StageCompleted, "", plan.DownloadBytes, plan.DownloadBytes)
 	return record, nil
 }
@@ -882,10 +904,23 @@ func prepareVersion(root *os.Root, plan Plan) (string, error) {
 		return "", err
 	}
 	old, err := root.ReadFile(path.Join(base, "manifest.md5"))
-	if err == nil && !bytes.Equal(old, identity) {
-		base += "-" + plan.ManifestMD5
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
+	}
+	_, retained := root.Lstat(path.Join(base, retainedFile))
+	if retained != nil && !errors.Is(retained, os.ErrNotExist) {
+		return "", retained
+	}
+	if retained == nil || err == nil && !bytes.Equal(old, identity) {
+		base += "-" + plan.ManifestMD5
+		if err := checkDirs(root, base); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if _, err := root.Lstat(path.Join(base, retainedFile)); err == nil {
+			return "", ErrUninstallUnsafe
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
 	}
 	if err := makeDirs(root, base); err != nil {
 		return "", err

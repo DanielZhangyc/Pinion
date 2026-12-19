@@ -73,6 +73,12 @@ func storageEvidence(ctx context.Context, c *storageChannel) (*storageCandidate,
 	if err != nil {
 		return nil, err
 	}
+	return versionStorage(ctx, c, record)
+}
+
+// Historical versions need independent proof of activation before use here.
+func versionStorage(ctx context.Context, c *storageChannel, record Record) (*storageCandidate, error) {
+	root := c.root
 	base := recordBase(record)
 	version, err := versionCompleted(root, base, Plan{Game: c.game, Version: record.Version, ManifestMD5: record.ManifestMD5})
 	if err != nil {
@@ -412,6 +418,13 @@ func (s *storageCandidate) clean(ctx context.Context, c *storageChannel, result 
 	if err != nil || !reflect.DeepEqual(current, s) {
 		return errors.Join(ErrStorageChanged, err)
 	}
+	if err := s.prepareCleanup(ctx, c, current); err != nil {
+		return err
+	}
+	return s.removeVolumes(ctx, c.root, result)
+}
+
+func (s *storageCandidate) prepareCleanup(ctx context.Context, c *storageChannel, current *storageCandidate) error {
 	root := c.root
 	_, proofErr := loadOwnership(root, current.record)
 	if proofErr != nil && !errors.Is(proofErr, os.ErrNotExist) {
@@ -475,6 +488,10 @@ func (s *storageCandidate) clean(ctx context.Context, c *storageChannel, result 
 			return err
 		}
 	}
+	return nil
+}
+
+func (s *storageCandidate) removeVolumes(ctx context.Context, root *os.Root, result *CleanupResult) error {
 	dir := path.Join(s.cacheBase, "cache")
 	cache, err := root.OpenRoot(dir)
 	if err != nil {

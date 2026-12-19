@@ -1,0 +1,589 @@
+package download
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"syscall"
+)
+
+var (
+	// ErrUninstallPending means the installation is not launchable. LoadRecord
+	// returns the original Record with this error for an explicitly confirmed retry.
+	ErrUninstallPending = errors.New("uninstall incomplete")
+	ErrUninstallUnsafe  = errors.New("cannot establish installation ownership")
+)
+
+const uninstallFile = ".pinion-uninstall.json"
+const retainedFile = ".pinion-retained"
+
+// IDs, not directory timestamps: adding an unrelated file or removing a
+// previously verified cache entry must not invalidate the selected game.
+type uninstallBinding struct {
+	Device                        int64
+	Parent, Channel, Marker, Lock uint64
+	Active                        struct {
+		Inode   uint64
+		Version uint64
+		Created int64
+		Digest  string
+	}
+}
+
+func bindInstallation(root *os.Root, record Record) (uninstallBinding, error) {
+	var b uninstallBinding
+	parent, err := os.Lstat(filepath.Dir(root.Name()))
+	if err != nil {
+		return b, err
+	}
+	b.Parent, b.Device = idOf(parent).inode, idOf(parent).device
+	for name, dest := range map[string]*uint64{".": &b.Channel, ".gryph-download.json": &b.Marker, ".lock": &b.Lock} {
+		info, err := root.Lstat(name)
+		if err != nil {
+			return b, err
+		}
+		if idOf(info).device != b.Device || name != "." && !singleRegular(info) {
+			return b, ErrUninstallUnsafe
+		}
+		*dest = idOf(info).inode
+	}
+	active, err := root.Lstat("completed.json")
+	if errors.Is(err, os.ErrNotExist) {
+		return b, nil
+	}
+	if err != nil {
+		return b, err
+	}
+	if !singleRegular(active) || idOf(active).device != b.Device || active.Size() > metadataLimit {
+		return b, ErrUninstallUnsafe
+	}
+	data, err := root.ReadFile("completed.json")
+	if err != nil {
+		return b, err
+	}
+	b.Active.Inode = idOf(active).inode
+	b.Active.Created = active.Sys().(*syscall.Stat_t).Birthtimespec.Nano()
+	b.Active.Digest = ownershipDigest(data)
+	version, err := root.Lstat(path.Join(recordBase(record), "completed.json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return b, err
+	}
+	if err == nil {
+		b.Active.Version = idOf(version).inode
+	}
+	return b, nil
+}
+
+// Keep only fixed metadata identities in the recovery record. Game paths
+// always come from the digest-bound proof, and caches from the volume receipt.
+type uninstallVersion struct {
+	Record       Record
+	Directory    uint64
+	Differential string
+	Metadata     map[string]verifiedVolume
+}
+type uninstallPlan struct {
+	Binding  uninstallBinding
+	Versions []uninstallVersion // active first, then previously activated versions
+}
+
+func readUninstall(root *os.Root, game GameID) (*uninstallPlan, error) {
+	info, err := root.Lstat(uninstallFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || !singleRegular(info) || info.Size() > ownershipLimit {
+		return nil, errors.Join(ErrUninstallUnsafe, err)
+	}
+	data, err := root.ReadFile(uninstallFile)
+	if err != nil {
+		return nil, errors.Join(ErrUninstallUnsafe, err)
+	}
+	var p uninstallPlan
+	if err := json.Unmarshal(data, &p); err != nil || len(p.Versions) == 0 || p.Binding.Active.Inode == 0 {
+		return nil, ErrUninstallUnsafe
+	}
+	for _, v := range p.Versions {
+		r := v.Record
+		base := recordBase(r)
+		if r.Game != game || !validVersion(r.Version) || !validMD5(r.ManifestMD5) || r.CompletedAt.IsZero() ||
+			(path.Base(base) != r.Version && path.Base(base) != r.Version+"-"+r.ManifestMD5) ||
+			r.Directory != filepath.Join(root.Name(), base, "game") || v.Metadata["completed.json"].Inode == 0 || v.Metadata[ownershipFile].Inode == 0 {
+			return nil, ErrUninstallUnsafe
+		}
+	}
+	return &p, nil
+}
+
+// Uninstall requires launch.LockForUpdate from the controller. Only a Record
+// returned by Install or LoadRecord for this directory can authorize removal.
+func (m *Manager) Uninstall(ctx context.Context, confirmed Record) (result error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if confirmed.binding.Active.Inode == 0 {
+		return ErrStorageChanged
+	}
+	c, err := openStorageChannel(m.root, confirmed.Game, true)
+	if err != nil {
+		return err
+	}
+	if c == nil {
+		return ErrStorageChanged
+	}
+	defer func() { result = errors.Join(result, c.close()) }()
+	root := c.root
+	p, err := readUninstall(root, c.game)
+	if err != nil {
+		return err
+	}
+	binding, err := bindInstallation(root, confirmed)
+	if err != nil {
+		return err
+	}
+	if p != nil {
+		// The version pointer is removed before the active pointer. Only
+		// the published journal can account for an already removed record.
+		if binding.Active.Inode == 0 {
+			binding.Active = p.Binding.Active
+		} else if binding.Active.Version == 0 {
+			binding.Active.Version = p.Binding.Active.Version
+		}
+	}
+	if binding != confirmed.binding || binding.Parent != c.parent.inode {
+		return ErrStorageChanged
+	}
+	confirmed.binding = uninstallBinding{}
+	confirmed.CleanupWarning = nil
+	if p == nil {
+		active, err := loadRecord(root, c.game)
+		if err != nil {
+			return errors.Join(ErrUninstallUnsafe, err)
+		}
+		if !reflect.DeepEqual(active, confirmed) {
+			return ErrStorageChanged
+		}
+		p = &uninstallPlan{Binding: binding}
+		if err := p.collect(ctx, c, active); err != nil {
+			return err
+		}
+		if err := p.recheck(root); err != nil {
+			return err
+		}
+		data, err := json.Marshal(p)
+		if err != nil {
+			return err
+		}
+		if int64(len(data)) > ownershipLimit {
+			return ErrUninstallUnsafe
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := publishEvidence(root, ".", uninstallFile, data); err != nil {
+			return err
+		}
+	} else if p.Binding != binding || !reflect.DeepEqual(p.Versions[0].Record, confirmed) {
+		return ErrStorageChanged
+	}
+	if err := p.remove(ctx, c); err != nil {
+		return errors.Join(ErrUninstallPending, err)
+	}
+	return nil
+}
+
+func (p *uninstallPlan) recheck(root *os.Root) error {
+	if err := realAncestors(root.Name()); err != nil {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	current, err := os.Lstat(root.Name())
+	if err != nil || !current.IsDir() || idOf(current).inode != p.Binding.Channel || idOf(current).device != p.Binding.Device {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	now, err := bindInstallation(root, p.Versions[0].Record)
+	if now.Active.Version == 0 {
+		now.Active.Version = p.Binding.Active.Version
+	}
+	if err != nil || now != p.Binding {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	return nil
+}
+
+func (p *uninstallPlan) collect(ctx context.Context, c *storageChannel, active Record) error {
+	root := c.root
+	// A pre-upgrade active installation may still have its original archive.
+	// Establish the same proof as cache cleanup, without deleting the archive.
+	files, err := loadOwnership(root, active)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := recoverUninstallProof(ctx, c, active); err != nil {
+			return errors.Join(ErrUninstallUnsafe, err)
+		}
+		files, err = loadOwnership(root, active)
+	}
+	if err != nil {
+		return errors.Join(ErrUninstallUnsafe, err)
+	}
+	if err := p.addVersion(ctx, root, active, files); err != nil {
+		return errors.Join(ErrUninstallUnsafe, err)
+	}
+	entries, err := readStorageDir(root, "versions")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		base := path.Join("versions", entry.Name())
+		if !entry.IsDir() || base == recordBase(active) {
+			continue
+		}
+		version, suffix, qualified := strings.Cut(entry.Name(), "-")
+		if !validVersion(version) || qualified && !validMD5(suffix) {
+			continue
+		}
+		name := path.Join(base, "completed.json")
+		info, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !singleRegular(info) || info.Size() > metadataLimit || idOf(info).device != p.Binding.Device {
+			continue
+		}
+		data, err := root.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		var old Record
+		if json.Unmarshal(data, &old) != nil || old.Game != c.game || old.Version != version || recordBase(old) != base {
+			continue
+		}
+		// A version commit can survive a failed root switch. Without a
+		// published proof it is recovery material, even if older than active.
+		files, err := loadOwnership(root, old)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrStorageChanged) {
+				continue
+			}
+			return err
+		}
+		if err := p.addVersion(ctx, root, old, files); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recoverUninstallProof(ctx context.Context, c *storageChannel, r Record) error {
+	source, err := versionStorage(ctx, c, r)
+	if err != nil {
+		return err
+	}
+	if source != nil {
+		return source.prepareCleanup(ctx, c, source)
+	}
+	// Older differential installs can retain the authenticated target
+	// manifest after all volumes are gone. Without the patch receipt the
+	// same path may be debris from a failed patch followed by a full install.
+	if r.Receipt == nil || r.Receipt.Differential == "" || r.Receipt.Ownership != "" {
+		return ErrUninstallUnsafe
+	}
+	source = &storageCandidate{record: r, receipt: *r.Receipt, cutoff: r.installationCutoff(), files: make(map[string]verifiedVolume), verified: make(installedFiles)}
+	target := path.Join(recordBase(r), "target-game_files")
+	if err := source.remember(c.root, target); err != nil {
+		return err
+	}
+	if stamp := source.files[target]; stamp.Size > metadataLimit || stamp.Changed > source.cutoff {
+		return ErrUninstallUnsafe
+	}
+	if err := source.checkLegacyPatch(ctx, c.root, nil, true); err != nil {
+		return err
+	}
+	return source.preserveOwnership(c.root)
+}
+
+func (p *uninstallPlan) addVersion(ctx context.Context, root *os.Root, r Record, files installedFiles) error {
+	base := recordBase(r)
+	exe := storageExecutable(r.Game)
+	stamp, ok := files[exe]
+	if !ok || stamp.Device != p.Binding.Device {
+		return ErrUninstallUnsafe
+	}
+	if _, err := matchedFile(ctx, root, path.Join(base, "game", exe), stamp); err != nil {
+		return err
+	}
+	info, err := root.Lstat(base)
+	if err != nil || idOf(info).device != p.Binding.Device {
+		return errors.Join(ErrUninstallUnsafe, err)
+	}
+	v := uninstallVersion{Record: r, Directory: idOf(info).inode, Metadata: make(map[string]verifiedVolume)}
+	names := []string{"completed.json", ownershipFile}
+	receipt := r.Receipt
+	if receipt == nil || receipt.Ownership == "" {
+		names = append(names, legacyReceiptFile)
+		data, err := root.ReadFile(path.Join(base, legacyReceiptFile))
+		if err != nil {
+			return err
+		}
+		var saved Record
+		if err := json.Unmarshal(data, &saved); err != nil {
+			return err
+		}
+		receipt = saved.Receipt
+		if receipt == nil {
+			return ErrUninstallUnsafe
+		}
+		if receipt.Ownership == "" {
+			names = append(names, legacyReceiptFile+".sha256")
+		}
+	}
+	if receipt.Differential != "" {
+		if !validMD5(receipt.Differential) || volumeGroupID(receipt.Volumes) != receipt.Differential {
+			return ErrUninstallUnsafe
+		}
+		v.Differential = receipt.Differential
+		names = append(names, "target-game_files")
+	}
+	// Reject redirected cache or staging directories before creating a
+	// recovery record, even if no package currently occupies the path.
+	for _, dir := range uninstallDirs(receipt.Differential) {
+		full := path.Join(base, dir)
+		if err := checkDirs(root, full); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return errors.Join(ErrUninstallUnsafe, err)
+		}
+		info, err := root.Lstat(full)
+		if err != nil || idOf(info).device != p.Binding.Device {
+			return errors.Join(ErrUninstallUnsafe, err)
+		}
+	}
+	for _, name := range names {
+		full := path.Join(base, name)
+		info, err := root.Lstat(full)
+		if err != nil || !singleRegular(info) || idOf(info).device != p.Binding.Device || info.Size() > ownershipLimit {
+			return errors.Join(ErrUninstallUnsafe, err)
+		}
+		opened, digest, err := hashRegular(ctx, root, full, info.Size())
+		if err != nil || !os.SameFile(opened, info) {
+			return errors.Join(ErrStorageChanged, err)
+		}
+		if name == "target-game_files" && (digest != r.ManifestMD5 || identifyVolume(opened, "").Changed > r.installationCutoff()) {
+			return ErrUninstallUnsafe
+		}
+		v.Metadata[name] = identifyVolume(opened, digest)
+	}
+	p.Versions = append(p.Versions, v)
+	return nil
+}
+
+// Ctime can change on an immutable-flag toggle. Require the original
+// file, size and contents even after such a change.
+func matchedFile(ctx context.Context, root *os.Root, name string, stamp verifiedVolume) (os.FileInfo, error) {
+	if err := checkDirs(root, path.Dir(name)); err != nil {
+		return nil, err
+	}
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !singleRegular(info) || idOf(info) != (fileID{stamp.Device, stamp.Inode}) || info.Size() != stamp.Size ||
+		info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > stamp.Changed {
+		return nil, ErrStorageChanged
+	}
+	checked, err := verifiedFile(ctx, root, name, stamp.Size, stamp.MD5)
+	if err != nil {
+		return nil, err
+	}
+	if !singleRegular(checked) || identifyVolume(checked, "") != identifyVolume(info, "") {
+		return nil, ErrStorageChanged
+	}
+	return checked, nil
+}
+
+func removeMember(root *os.Root, name string, info os.FileInfo) error {
+	dir, err := root.OpenRoot(path.Dir(name))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return removeCheckedVolume(dir, path.Base(name), info)
+}
+
+func (p *uninstallPlan) remove(ctx context.Context, c *storageChannel) error {
+	root := c.root
+	journal, err := root.Lstat(uninstallFile)
+	if err != nil || !singleRegular(journal) {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	active, err := root.Lstat("completed.json")
+	if err == nil {
+		for _, v := range p.Versions {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := p.recheck(root); err != nil {
+				return err
+			}
+			if err := v.remove(ctx, c); err != nil {
+				return err
+			}
+		}
+		if err := p.recheck(root); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := removeCheckedVolume(root, "completed.json", active); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return removeCheckedVolume(root, uninstallFile, journal)
+}
+
+func (v uninstallVersion) remove(ctx context.Context, c *storageChannel) error {
+	root := c.root
+	base := recordBase(v.Record)
+	if err := checkDirs(root, base); err != nil {
+		return err
+	}
+	info, err := root.Lstat(base)
+	if err != nil || idOf(info).inode != v.Directory || idOf(info).device != c.parent.device {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	_, err = matchedFile(ctx, root, path.Join(base, "completed.json"), v.Metadata["completed.json"])
+	if err == nil {
+		files, err := loadOwnership(root, v.Record)
+		if err != nil {
+			return err
+		}
+		// Finish verified downloads while the executable is still present.
+		source, err := versionStorage(ctx, c, v.Record)
+		if err != nil {
+			return err
+		}
+		if source != nil {
+			if err := source.prepareCleanup(ctx, c, source); err != nil {
+				return err
+			}
+			if err := source.removeVolumes(ctx, root, &CleanupResult{}); err != nil {
+				return err
+			}
+		}
+		names := make([]string, 0, len(files))
+		for rel := range files {
+			names = append(names, rel)
+		}
+		slices.Sort(names)
+		for _, rel := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			name := path.Join(base, "game", rel)
+			info, err := matchedFile(ctx, root, name, files[rel])
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrStorageChanged) || errors.Is(err, ErrChecksum) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := removeMember(root, name, info); err != nil {
+				return err
+			}
+		}
+		if err := v.protectRemaining(ctx, root, files); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// Removing the version pointer ends the payload phase. A restart from
+	// here needs only the remaining fixed metadata, never a guessed game path.
+	for _, name := range []string{"completed.json", ownershipFile, legacyReceiptFile, legacyReceiptFile + ".sha256", "target-game_files"} {
+		stamp, ok := v.Metadata[name]
+		if !ok {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		full := path.Join(base, name)
+		info, err := matchedFile(ctx, root, full, stamp)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := removeMember(root, full, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func uninstallDirs(differential string) []string {
+	dirs := []string{"game", "cache", "staging", "patch-staging"}
+	if validMD5(differential) {
+		dirs = append(dirs, "differential-"+differential+"/cache")
+	}
+	return dirs
+}
+
+// Keep game/ and manifest.md5 for the existing Endfield mapping. A later
+// install must not reuse any retained data as an archive or extraction target.
+// Inspect only directories implied by the verified installation, never descend
+// into user-created directories.
+func (v uninstallVersion) protectRemaining(ctx context.Context, root *os.Root, files installedFiles) error {
+	base := recordBase(v.Record)
+	dirs := make(map[string]bool)
+	for _, dir := range uninstallDirs(v.Differential) {
+		dirs[dir] = true
+	}
+	for name := range files {
+		for d := path.Dir(path.Join("game", name)); !dirs[d]; d = path.Dir(d) {
+			dirs[d] = true
+		}
+	}
+	for dir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		full := path.Join(base, dir)
+		if err := checkDirs(root, full); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		entries, err := readStorageDir(root, full)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() && dirs[path.Join(dir, entry.Name())] {
+				continue
+			}
+			err := publishEvidence(root, base, retainedFile, nil)
+			if errors.Is(err, os.ErrExist) {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}

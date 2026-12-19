@@ -462,6 +462,7 @@ func loadOwnership(root *os.Root, r Record) (installedFiles, error) {
 		return nil, err
 	}
 	r.CleanupWarning = nil
+	r.binding = uninstallBinding{}
 	base := recordBase(r)
 	version, err := versionCompleted(root, base, Plan{Game: r.Game, Version: r.Version, ManifestMD5: r.ManifestMD5})
 	if err != nil {
