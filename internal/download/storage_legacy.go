@@ -120,6 +120,9 @@ func readStorageDir(root *os.Root, name string) ([]os.DirEntry, error) {
 }
 
 func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root, deep bool) (err error) {
+	if deep {
+		s.verified = make(installedFiles)
+	}
 	a := &localArchive{root: root, base: s.cacheBase}
 	var size int64
 	for _, v := range s.receipt.Volumes {
@@ -170,7 +173,17 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 			return ErrStorageChanged
 		}
 		members[dest] = true
-		if deep || int64(f.UncompressedSize64) <= budget {
+		if deep {
+			file, err := archiveIdentity(ctx, f, name)
+			if err != nil {
+				return err
+			}
+			if err := s.verified.verify(ctx, root, base, file); err != nil {
+				return err
+			}
+			continue
+		}
+		if int64(f.UncompressedSize64) <= budget {
 			budget -= int64(f.UncompressedSize64)
 			// Reading through EOF checks the compressed data and CRC. Independently
 			// require the installed file to match the same directory entry.
@@ -247,7 +260,7 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 		target[f.Path] = f
 		if deep || f.Size <= budget {
 			budget -= f.Size
-			if err := verifyFile(ctx, root, name, f.Size, f.MD5); err != nil {
+			if err := s.verified.verify(ctx, root, base, f); err != nil {
 				return err
 			}
 		}
@@ -278,6 +291,15 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 				return ErrStorageChanged
 			}
 		}
+		if deep && f.Flags&1 == 0 {
+			file, err := archiveIdentity(ctx, f, f.Name)
+			if err != nil {
+				return err
+			}
+			if err := s.verified.verify(ctx, root, base, file); err != nil {
+				return err
+			}
+		}
 		sidecars++
 	}
 	if sidecars != 2 {
@@ -300,7 +322,7 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 	}
 	for _, f := range replacements {
 		if f.Path == "game_files" {
-			if err := verifyFile(ctx, root, path.Join(base, "game/game_files"), f.Size, f.MD5); err != nil {
+			if err := s.verified.verify(ctx, root, base, f); err != nil {
 				return err
 			}
 		} else if expected, ok := target[f.Path]; !ok || f != expected {

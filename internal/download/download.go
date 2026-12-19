@@ -65,6 +65,7 @@ type Plan struct {
 	ManifestBytes int64  `json:"manifest_bytes"`
 	archiveFiles  []archiveItem
 	patch         *patchPlan
+	verified      installedFiles
 }
 
 type archiveItem struct {
@@ -630,12 +631,31 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 		return record, err
 	}
 	if completed != nil {
+		if completed.Receipt != nil && completed.Receipt.Ownership != "" {
+			if _, err := gr.Lstat(path.Join(base, ownershipFile)); errors.Is(err, os.ErrNotExist) {
+				plan.verified = make(installedFiles)
+			} else if err != nil {
+				return record, err
+			}
+		}
 		if err := verifyPlan(ctx, gr, plan, base, emit); err != nil {
 			return record, err
 		}
+		var proofErr error
+		if plan.verified != nil {
+			proofErr = plan.retryExtras(ctx, gr, base, completed.Receipt)
+			if ctx.Err() != nil {
+				return record, ctx.Err()
+			}
+			if proofErr != nil {
+				plan.verified = nil
+			}
+		}
 		// Retain the original source on a pointer retry, even if a different
 		// plan is now available. Reusing a version never authorizes deletion.
-		return commitRecord(gr, plan, base, completed.Receipt, false, emit)
+		record, err = commitRecord(gr, plan, base, completed.Receipt, false, emit)
+		record.CleanupWarning = errors.Join(record.CleanupWarning, proofErr)
+		return record, err
 	}
 	if plan.patch != nil {
 		if installed.Version != plan.patch.oldVersion || installed.ManifestMD5 != plan.patch.oldManifest {
@@ -688,6 +708,10 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 	if unpacked != plan.UnpackedBytes {
 		return record, errors.New("ZIP expanded size changed")
 	}
+	plan.verified = make(installedFiles, len(plan.Files))
+	if err := plan.includeArchiveExtras(ctx, zr); err != nil {
+		return record, err
+	}
 	var extracted int64
 	emit(StageExtracting, "", 0, unpacked)
 	for i, f := range zr.File {
@@ -737,6 +761,16 @@ func recordBase(record Record) string {
 
 func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt, cleanup bool, emit func(string, string, int64, int64)) (Record, error) {
 	record := Record{Game: plan.Game, Version: plan.Version, Directory: filepath.Join(root.Name(), base, "game"), CompletedAt: time.Now().UTC(), ManifestMD5: plan.ManifestMD5, Receipt: receipt}
+	// Commit the expected digest first. The proof itself is published only
+	// after switching the root, never for a pending version alone.
+	var proof []byte
+	var proofErr error
+	if plan.verified != nil {
+		proof, proofErr = encodeOwnership(root, record, plan.verified)
+	}
+	if cleanup && proofErr == nil {
+		receipt.Ownership = ownershipDigest(proof)
+	}
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return record, err
@@ -747,7 +781,12 @@ func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt,
 	if err := atomicWrite(root, "completed.json", data); err != nil {
 		return record, err
 	}
-	if cleanup {
+	if proofErr == nil && proof != nil {
+		proofErr = publishOwnership(root, record, proof, receipt.Ownership)
+	}
+	if proofErr != nil {
+		record.CleanupWarning = proofErr
+	} else if cleanup {
 		record.CleanupWarning = receipt.removeVerified(root, base)
 	}
 	emit(StageCompleted, "", plan.DownloadBytes, plan.DownloadBytes)
@@ -784,7 +823,7 @@ func verifyPlan(ctx context.Context, root *os.Root, plan Plan, base string, emit
 	}
 	emit(StageVerifying, "", 0, total)
 	for _, f := range plan.Files {
-		if err := verifyFile(ctx, root, path.Join(base, "game", f.Path), f.Size, f.MD5); err != nil {
+		if err := plan.verified.verify(ctx, root, base, f); err != nil {
 			return err
 		}
 		verified += f.Size
@@ -1002,30 +1041,45 @@ func atomicWrite(root *os.Root, name string, b []byte) error {
 }
 
 func verifyFile(ctx context.Context, root *os.Root, name string, size int64, want string) error {
-	if err := regular(root, name); err != nil {
-		return err
-	}
-	f, err := root.Open(name)
+	_, err := verifiedFile(ctx, root, name, size, want)
+	return err
+}
+
+// Bind a digest to the opened file that furnished the bytes, not a later
+// lookup of its public name.
+func verifiedFile(ctx context.Context, root *os.Root, name string, size int64, want string) (os.FileInfo, error) {
+	info, md5, err := hashRegular(ctx, root, name, size)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if md5 != want {
+		return nil, fmt.Errorf("%s: %w (MD5)", name, ErrChecksum)
+	}
+	return info, nil
+}
+
+func hashRegular(ctx context.Context, root *os.Root, name string, size int64) (os.FileInfo, string, error) {
+	if err := regular(root, name); err != nil {
+		return nil, "", err
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, "", err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	if info.Size() != size {
-		return fmt.Errorf("%s: %w (size)", name, ErrChecksum)
+	if !info.Mode().IsRegular() || info.Size() != size {
+		return nil, "", fmt.Errorf("%s: %w (size)", name, ErrChecksum)
 	}
 	h := md5.New()
 	_, err = io.Copy(h, &contextReader{ctx: ctx, r: f})
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	if hex.EncodeToString(h.Sum(nil)) != want {
-		return fmt.Errorf("%s: %w (MD5)", name, ErrChecksum)
-	}
-	return nil
+	return info, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 type contextReader struct {

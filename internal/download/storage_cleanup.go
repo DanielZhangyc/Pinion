@@ -33,6 +33,7 @@ type storageCandidate struct {
 	volumes   map[string]*verifiedVolume
 	isolated  map[int]string
 	legacy    bool
+	verified  installedFiles
 }
 
 // Matches the root-level executable selected by launch.profile.
@@ -322,19 +323,23 @@ func (s *storageCandidate) verifyVolumes(ctx context.Context, root *os.Root) err
 	return nil
 }
 
-func (s *storageCandidate) saveLegacyReceipt(root *os.Root) (result error) {
+func (s *storageCandidate) saveLegacyReceipt(root *os.Root) error {
 	saved := s.record
 	saved.Receipt = &s.receipt
 	data, err := json.Marshal(saved)
 	if err != nil {
 		return err
 	}
-	dir, err := root.OpenRoot(recordBase(saved))
+	return publishEvidence(root, recordBase(saved), legacyReceiptFile, data)
+}
+
+func publishEvidence(root *os.Root, base, name string, data []byte) (result error) {
+	dir, err := root.OpenRoot(base)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	tmp := legacyReceiptFile + "." + rand.Text()
+	tmp := name + "." + rand.Text()
 	f, err := dir.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -365,7 +370,7 @@ func (s *storageCandidate) saveLegacyReceipt(root *os.Root) (result error) {
 	defer runtime.UnlockOSThread()
 	code := errno()
 	fd := int32(parent.Fd())
-	if rename(fd, tmp, fd, legacyReceiptFile, renameExclusive) != 0 {
+	if rename(fd, tmp, fd, name, renameExclusive) != 0 {
 		return syscall.Errno(*code)
 	}
 	return nil
@@ -406,7 +411,14 @@ func (s *storageCandidate) clean(ctx context.Context, c *storageChannel, result 
 		return errors.Join(ErrStorageChanged, err)
 	}
 	root := c.root
-	if current.legacy {
+	_, proofErr := loadOwnership(root, current.record)
+	if proofErr != nil && !errors.Is(proofErr, os.ErrNotExist) {
+		return proofErr
+	}
+	if current.legacy || proofErr != nil {
+		if len(current.volumes) != len(current.receipt.Volumes) || len(current.isolated) != 0 {
+			return ErrStorageChanged
+		}
 		if err := current.checkLegacyArchive(ctx, root, true); err != nil {
 			return err
 		}
@@ -449,8 +461,8 @@ func (s *storageCandidate) clean(ctx context.Context, c *storageChannel, result 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if current.legacy {
-		if err := current.saveLegacyReceipt(root); err != nil {
+	if proofErr != nil {
+		if err := current.preserveOwnership(root); err != nil {
 			return err
 		}
 	}

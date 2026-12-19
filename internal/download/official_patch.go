@@ -663,6 +663,7 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 		done += f.Size
 		emit(StageExtracting, f.Path, done, p.UnpackedBytes)
 	}
+	p.verified = make(installedFiles, len(p.Files)+2)
 	if err := writePatchSidecars(ctx, root, p, base, entries); err != nil {
 		return empty, err
 	}
@@ -709,7 +710,11 @@ func writePatchSidecars(ctx context.Context, root *os.Root, p Plan, base string,
 		if err := atomicWrite(root, name, artifact.data); err != nil {
 			return err
 		}
-		if err := verifyFile(ctx, root, name, int64(len(artifact.data)), artifact.md5); err != nil {
+		if rel, ok := strings.CutPrefix(artifact.name, "game/"); ok {
+			if err := p.verified.verify(ctx, root, base, File{Path: rel, Size: int64(len(artifact.data)), MD5: artifact.md5}); err != nil {
+				return err
+			}
+		} else if err := verifyFile(ctx, root, name, int64(len(artifact.data)), artifact.md5); err != nil {
 			return err
 		}
 	}
