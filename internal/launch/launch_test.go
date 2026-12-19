@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"pinion/internal/download"
@@ -169,7 +170,36 @@ func TestBilibiliProfile(t *testing.T) {
 	}
 }
 
+// Use the repository inode shared by linked worktrees, without creating
+// shared files or reading any directory entries. The kernel releases the
+// advisory lock on exit, even if a test process crashes.
+func lockProcessTests(t *testing.T, mode int) {
+	t.Helper()
+	// Match TestStorageController even when Git discovery stops at the
+	// module root. Only an archive without metadata uses go.mod instead.
+	path := "../../go.mod"
+	if _, err := os.Lstat("../../.git"); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		common, err := exec.Command("git", "--git-dir=../../.git", "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		path = strings.TrimSpace(string(common))
+	}
+	lock, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	if err := syscall.Flock(int(lock.Fd()), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestUpdateAndLaunchShareLock(t *testing.T) {
+	lockProcessTests(t, syscall.LOCK_SH)
 	root := t.TempDir()
 	t.Setenv(paths.DataRootEnvironment, root)
 	for _, game := range []download.GameID{download.Arknights, download.ArknightsBilibili, download.Endfield} {
@@ -262,6 +292,7 @@ func TestIdleGameRejectsActualProcessAndReleasesLock(t *testing.T) {
 // Genuine processes run under game and helper names from installation layouts,
 // as Wine processes do. No game, Wine, or prefix is started.
 func TestDistributionProcessAttribution(t *testing.T) {
+	lockProcessTests(t, syscall.LOCK_EX)
 	t.Setenv(paths.DataRootEnvironment, t.TempDir())
 	if running, err := gamewatch.Running("Arknights.exe"); err != nil || running {
 		t.Skipf("a real Arknights.exe is running or undetectable: %v", err)
