@@ -320,6 +320,11 @@ func (p *uninstallPlan) addVersion(ctx context.Context, root *os.Root, r Record,
 		return ErrUninstallUnsafe
 	}
 	if _, err := matchedFile(ctx, root, path.Join(base, "game", exe), stamp); err != nil {
+		// A damaged historical copy is not a removal target. The active
+		// installation, collected first, still requires a verified program.
+		if len(p.Versions) != 0 && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	info, err := root.Lstat(base)
@@ -327,7 +332,7 @@ func (p *uninstallPlan) addVersion(ctx context.Context, root *os.Root, r Record,
 		return errors.Join(ErrUninstallUnsafe, err)
 	}
 	v := uninstallVersion{Record: r, Directory: idOf(info).inode, Metadata: make(map[string]verifiedVolume)}
-	names := []string{"completed.json", ownershipFile}
+	names := []string{"completed.json", ownershipFile, "manifest.md5"}
 	receipt := r.Receipt
 	if receipt == nil || receipt.Ownership == "" {
 		names = append(names, legacyReceiptFile)
@@ -354,9 +359,12 @@ func (p *uninstallPlan) addVersion(ctx context.Context, root *os.Root, r Record,
 		v.Differential = receipt.Differential
 		names = append(names, "target-game_files")
 	}
-	// Reject redirected cache or staging directories before creating a
-	// recovery record, even if no package currently occupies the path.
-	for _, dir := range uninstallDirs(receipt.Differential) {
+	// Inspect every known parent before journaling or removing the first
+	// member. A redirected subtree must not strand a partial installation.
+	for dir := range uninstallDirs(receipt.Differential, files) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		full := path.Join(base, dir)
 		if err := checkDirs(root, full); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -436,7 +444,10 @@ func (p *uninstallPlan) remove(ctx context.Context, c *storageChannel) error {
 			if err := p.recheck(root); err != nil {
 				return err
 			}
-			if err := v.remove(ctx, c); err != nil {
+			if err := v.remove(ctx, c, journal); err != nil {
+				return err
+			}
+			if err := v.reserveReinstall(ctx, root, p.Versions[0].Record); err != nil {
 				return err
 			}
 		}
@@ -455,7 +466,40 @@ func (p *uninstallPlan) remove(ctx context.Context, c *storageChannel) error {
 	return removeCheckedVolume(root, uninstallFile, journal)
 }
 
-func (v uninstallVersion) remove(ctx context.Context, c *storageChannel) error {
+// If the hot update's qualified directory holds personal files, the cleared
+// original slot is the only other valid location for the same release. Keep
+// game/ and a valid manifest marker for the existing Endfield mapping. Never
+// repurpose a pending version or a directory outside this uninstall plan.
+func (v uninstallVersion) reserveReinstall(ctx context.Context, root *os.Root, current Record) error {
+	base := recordBase(v.Record)
+	if base != path.Join("versions", current.Version) || base == recordBase(current) {
+		return nil
+	}
+	if _, err := root.Lstat(path.Join(recordBase(current), retainedFile)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if _, err := root.Lstat(path.Join(base, retainedFile)); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	marker := path.Join(base, "manifest.md5")
+	if _, err := root.Lstat(marker + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := matchedFile(ctx, root, marker, v.Metadata["manifest.md5"]); err != nil {
+		// The marker may have been switched before an interrupted root
+		// removal. Never write over a different file on retry.
+		if errors.Is(err, ErrStorageChanged) || errors.Is(err, ErrChecksum) {
+			return nil
+		}
+		return err
+	}
+	return atomicWrite(root, marker, []byte(current.ManifestMD5+"\n"))
+}
+
+func (v uninstallVersion) remove(ctx context.Context, c *storageChannel, journal os.FileInfo) error {
 	root := c.root
 	base := recordBase(v.Record)
 	if err := checkDirs(root, base); err != nil {
@@ -465,9 +509,10 @@ func (v uninstallVersion) remove(ctx context.Context, c *storageChannel) error {
 	if err != nil || idOf(info).inode != v.Directory || idOf(info).device != c.parent.device {
 		return errors.Join(ErrStorageChanged, err)
 	}
+	var files installedFiles
 	_, err = matchedFile(ctx, root, path.Join(base, "completed.json"), v.Metadata["completed.json"])
 	if err == nil {
-		files, err := loadOwnership(root, v.Record)
+		files, err = loadOwnership(root, v.Record)
 		if err != nil {
 			return err
 		}
@@ -489,6 +534,7 @@ func (v uninstallVersion) remove(ctx context.Context, c *storageChannel) error {
 			names = append(names, rel)
 		}
 		slices.Sort(names)
+		missing := make(map[string]map[fileID]string)
 		for _, rel := range names {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -496,6 +542,12 @@ func (v uninstallVersion) remove(ctx context.Context, c *storageChannel) error {
 			name := path.Join(base, "game", rel)
 			info, err := matchedFile(ctx, root, name, files[rel])
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrStorageChanged) || errors.Is(err, ErrChecksum) {
+				dir := path.Dir(name)
+				if missing[dir] == nil {
+					missing[dir] = make(map[fileID]string)
+				}
+				stamp := files[rel]
+				missing[dir][fileID{stamp.Device, stamp.Inode}] = rel
 				continue
 			}
 			if err != nil {
@@ -505,14 +557,52 @@ func (v uninstallVersion) remove(ctx context.Context, c *storageChannel) error {
 				return err
 			}
 		}
-		if err := v.protectRemaining(ctx, root, files); err != nil {
-			return err
+		// A previous removal can stop after the private rename. Look only
+		// beside the original member, even if a new file occupies its name.
+		for dir, ids := range missing {
+			if err := checkDirs(root, dir); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			err := visitIsolated(ctx, root, dir, func(full string, parent, entry os.FileInfo) error {
+				rel, ok := ids[idOf(entry)]
+				if !ok || idOf(parent).device != c.parent.device {
+					return nil
+				}
+				// A private directory predating this uninstall cannot have
+				// been created by its interrupted removal.
+				if parent.Sys().(*syscall.Stat_t).Birthtimespec.Nano() < journal.Sys().(*syscall.Stat_t).Birthtimespec.Nano() {
+					return nil
+				}
+				info, err := matchedFile(ctx, root, full, files[rel])
+				if errors.Is(err, ErrStorageChanged) || errors.Is(err, ErrChecksum) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				local, err := root.OpenRoot(dir)
+				if err != nil {
+					return err
+				}
+				defer local.Close()
+				return finishIsolatedVolume(local, path.Base(rel), strings.TrimPrefix(full, dir+"/"), info)
+			})
+			if err != nil {
+				return err
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	// Removing the version pointer ends the payload phase. A restart from
-	// here needs only the remaining fixed metadata, never a guessed game path.
+	// A missing pointer alone cannot prove we finished the payload phase.
+	// Without it no further game path can be removed, and any remaining
+	// subtree is protected from reuse, even on a later restart.
+	if err := v.protectRemaining(ctx, root, files); err != nil {
+		return err
+	}
 	for _, name := range []string{"completed.json", ownershipFile, legacyReceiptFile, legacyReceiptFile + ".sha256", "target-game_files"} {
 		stamp, ok := v.Metadata[name]
 		if !ok {
@@ -536,10 +626,15 @@ func (v uninstallVersion) remove(ctx context.Context, c *storageChannel) error {
 	return nil
 }
 
-func uninstallDirs(differential string) []string {
-	dirs := []string{"game", "cache", "staging", "patch-staging"}
+func uninstallDirs(differential string, files installedFiles) map[string]bool {
+	dirs := map[string]bool{"game": true, "cache": true, "staging": true, "patch-staging": true}
 	if validMD5(differential) {
-		dirs = append(dirs, "differential-"+differential+"/cache")
+		dirs["differential-"+differential+"/cache"] = true
+	}
+	for name := range files {
+		for d := path.Dir(path.Join("game", name)); !dirs[d]; d = path.Dir(d) {
+			dirs[d] = true
+		}
 	}
 	return dirs
 }
@@ -550,15 +645,7 @@ func uninstallDirs(differential string) []string {
 // into user-created directories.
 func (v uninstallVersion) protectRemaining(ctx context.Context, root *os.Root, files installedFiles) error {
 	base := recordBase(v.Record)
-	dirs := make(map[string]bool)
-	for _, dir := range uninstallDirs(v.Differential) {
-		dirs[dir] = true
-	}
-	for name := range files {
-		for d := path.Dir(path.Join("game", name)); !dirs[d]; d = path.Dir(d) {
-			dirs[d] = true
-		}
-	}
+	dirs := uninstallDirs(v.Differential, files)
 	for dir := range dirs {
 		if err := ctx.Err(); err != nil {
 			return err
