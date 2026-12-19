@@ -36,10 +36,18 @@ func localPlan(t *testing.T, root *os.Root, game GameID, version string) (Plan, 
 	return splitPlan(t, root, game, version, nil)
 }
 
+func fixtureExecutable(game GameID) string {
+	if game == Endfield {
+		return "Endfield.exe"
+	}
+	return "Arknights.exe"
+}
+
 func splitPlan(t *testing.T, root *os.Root, game GameID, version string, pp *patchPlan) (Plan, string) {
 	t.Helper()
 	payload := []byte(string(game) + " " + version)
-	file := File{Path: "client.bin", Size: int64(len(payload)), MD5: sumMD5(payload)}
+	file := File{Path: fixtureExecutable(game), Size: int64(len(payload)), MD5: sumMD5(payload)}
+	files := []File{file}
 	manifest, err := json.Marshal(file)
 	requireOK(t, err)
 	var buf bytes.Buffer
@@ -49,7 +57,6 @@ func splitPlan(t *testing.T, root *os.Root, game GameID, version string, pp *pat
 	_, err = out.Write(payload)
 	requireOK(t, err)
 	if pp != nil {
-		pp.manifest = manifest
 		pp.recipes = map[string]patchRecipe{file.Path: {archive: file.Path}}
 		// Encode the local file list in the package_files format consumed by
 		// checkPackageFiles. No HTTP endpoints or publisher responses are used.
@@ -63,11 +70,24 @@ func splitPlan(t *testing.T, root *os.Root, game GameID, version string, pp *pat
 		data := bytes.Clone(manifest)
 		data = append(data, bytes.Repeat([]byte{byte(pad)}, pad)...)
 		cipher.NewCBCEncrypter(block, iv).CryptBlocks(data, data)
+		// This one-replacement patch has identical target and package lists.
+		manifest, pp.manifest = data, data
 		out, err = w.Create("package_files")
 		requireOK(t, err)
 		_, err = out.Write(data)
 		requireOK(t, err)
 		_, err = w.Create("game_files")
+		requireOK(t, err)
+	} else {
+		config := []byte("settings")
+		item := File{Path: "config.ini", Size: int64(len(config)), MD5: sumMD5(config)}
+		files = append(files, item)
+		line, err := json.Marshal(item)
+		requireOK(t, err)
+		manifest = append(append(manifest, '\n'), line...)
+		out, err = w.Create(item.Path)
+		requireOK(t, err)
+		_, err = out.Write(config)
 		requireOK(t, err)
 	}
 	requireOK(t, w.Close())
@@ -75,7 +95,7 @@ func splitPlan(t *testing.T, root *os.Root, game GameID, version string, pp *pat
 	requireOK(t, err)
 	items, size, err := inspectPatchArchive(zr)
 	requireOK(t, err)
-	p := Plan{Game: game, Version: version, ManifestMD5: sumMD5(manifest), ManifestBytes: int64(len(manifest)), Files: []File{file}, archiveFiles: items, UnpackedBytes: size, DownloadBytes: int64(buf.Len())}
+	p := Plan{Game: game, Version: version, ManifestMD5: sumMD5(manifest), ManifestBytes: int64(len(manifest)), Files: files, archiveFiles: items, UnpackedBytes: size, DownloadBytes: int64(buf.Len())}
 	base, err := prepareVersion(root, p)
 	requireOK(t, err)
 	parts := [][]byte{buf.Bytes()[:buf.Len()/2], buf.Bytes()[buf.Len()/2:]}
@@ -298,7 +318,7 @@ func TestCleanupDifferential(t *testing.T) {
 			}
 			requireBytes(t, root, packName(base, 0), "other")
 			requireBytes(t, root, path.Join(base, "target-game_files"), string(pp.manifest))
-			requireBytes(t, root, path.Join(base, "game/client.bin"), string(game)+" 2.0")
+			requireBytes(t, root, path.Join(base, "game", fixtureExecutable(game)), string(game)+" 2.0")
 			next, _ := localPlan(t, root, game, "3.0")
 			_, err = m.Install(t.Context(), next, nil)
 			requireOK(t, err)
@@ -368,7 +388,7 @@ func TestCleanupInstall(t *testing.T) {
 				if rec.Version != version {
 					t.Fatal(rec)
 				}
-				requireBytes(t, root, path.Join(recordBase(rec), "game/client.bin"), string(game)+" "+version)
+				requireBytes(t, root, path.Join(recordBase(rec), "game", fixtureExecutable(game)), string(game)+" "+version)
 			}
 		})
 	}
@@ -398,7 +418,7 @@ func TestCleanupFailureRecovery(t *testing.T) {
 					case "pause":
 						cancel()
 					case "checksum":
-						requireOK(t, root.WriteFile(path.Join(base, "game/client.bin"), []byte("damaged"), 0644))
+						requireOK(t, root.WriteFile(path.Join(base, "game/Endfield.exe"), []byte("damaged"), 0644))
 					}
 				}
 			})

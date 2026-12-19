@@ -61,10 +61,12 @@ func (r *volumeReceipt) removeVerified(root *os.Root, base string) error {
 	return errors.Join(failed, cache.Close())
 }
 
+const cleanupPrefix = ".pinion-cleanup-"
+
 func removeCheckedVolume(cache *os.Root, name string, checked os.FileInfo) error {
 	// Never unlink a public package name. A concurrent writer may have
 	// replaced it after Lstat, or may reuse it immediately after Rename.
-	dir := ".pinion-cleanup-" + rand.Text()
+	dir := cleanupPrefix + rand.Text()
 	if err := cache.Mkdir(dir, 0700); err != nil {
 		return err
 	}
@@ -93,7 +95,7 @@ func finishIsolatedVolume(cache *os.Root, name, isolated string, checked os.File
 	// Unlike ctime, file identity, size and mtime survive a rename.
 	if !moved.Mode().IsRegular() || moved.Sys().(*syscall.Stat_t).Nlink != 1 ||
 		!os.SameFile(checked, moved) || moved.Size() != checked.Size() || !moved.ModTime().Equal(checked.ModTime()) {
-		err = fmt.Errorf("%s: package changed during cleanup", name)
+		err = fmt.Errorf("%s: package changed during cleanup: %w", name, ErrStorageChanged)
 	} else {
 		err = private.Remove(entry)
 		if err == nil {

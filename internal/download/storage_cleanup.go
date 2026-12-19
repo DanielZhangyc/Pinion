@@ -1,0 +1,496 @@
+package download
+
+import (
+	"context"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/ebitengine/purego"
+)
+
+const legacyReceiptFile = ".pinion-verified-volumes.json"
+
+// Only the backend retains paths and file identities. The public byte counts
+// and selection state never supply names to a filesystem operation.
+type storageCandidate struct {
+	record    Record
+	parent    fileID
+	files     map[string]verifiedVolume
+	cacheBase string
+	receipt   volumeReceipt
+	volumes   map[string]*verifiedVolume
+	isolated  map[int]string
+	legacy    bool
+}
+
+// Matches the root-level executable selected by launch.profile.
+func storageExecutable(game GameID) string {
+	if game == Endfield {
+		return "Endfield.exe"
+	}
+	return "Arknights.exe"
+}
+
+func (s *storageCandidate) volumeName(i int) string {
+	if name := s.isolated[i]; name != "" {
+		return name
+	}
+	return packName(s.cacheBase, i)
+}
+
+func (s *storageCandidate) remember(root *os.Root, name string) error {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() && !singleRegular(info) {
+		return ErrStorageChanged
+	}
+	s.files[name] = identifyVolume(info, "")
+	return nil
+}
+
+func storageEvidence(ctx context.Context, c *storageChannel) (*storageCandidate, error) {
+	root := c.root
+	if _, err := root.Lstat("completed.json"); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	record, err := loadRecord(root, c.game)
+	if err != nil {
+		return nil, err
+	}
+	base := recordBase(record)
+	version, err := versionCompleted(root, base, Plan{Game: c.game, Version: record.Version, ManifestMD5: record.ManifestMD5})
+	if err != nil {
+		return nil, err
+	}
+	if version == nil || !reflect.DeepEqual(*version, record) {
+		return nil, ErrStorageChanged
+	}
+	s := &storageCandidate{record: record, parent: c.parent, files: map[string]verifiedVolume{}, cacheBase: base, volumes: map[string]*verifiedVolume{}}
+	for _, name := range []string{".", ".lock", ".gryph-download.json", "completed.json", "versions", base, path.Join(base, "completed.json"), path.Join(base, "manifest.md5"), path.Join(base, "game")} {
+		if err := s.remember(root, name); err != nil {
+			return nil, err
+		}
+	}
+	lock, err := c.lock.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if identifyVolume(lock, "") != s.files[".lock"] {
+		return nil, ErrStorageChanged
+	}
+	receipt := record.Receipt
+	completed := record.CompletedAt
+	if receipt == nil {
+		// Reopen a legacy group after a partial cleanup without changing either
+		// launcher completion record or treating a truncated archive as complete.
+		name := path.Join(base, legacyReceiptFile)
+		if err := s.remember(root, name); err == nil {
+			if s.files[name].Size > metadataLimit {
+				return nil, ErrStorageChanged
+			}
+			data, err := root.ReadFile(name)
+			if err != nil {
+				return nil, err
+			}
+			var saved Record
+			if err := json.Unmarshal(data, &saved); err != nil {
+				return nil, err
+			}
+			receipt = saved.Receipt
+			saved.Receipt = nil
+			// A verified switch back to the same directory and manifest
+			// republishes completed.json with a new activation time.
+			if saved.CompletedAt.IsZero() || saved.CompletedAt.After(record.CompletedAt) {
+				return nil, ErrStorageChanged
+			}
+			completed = saved.CompletedAt
+			saved.CompletedAt = record.CompletedAt
+			if receipt == nil || saved != record {
+				return nil, ErrStorageChanged
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	if receipt == nil {
+		if err := s.discoverLegacy(ctx, root); err != nil {
+			return nil, err
+		}
+	} else {
+		if len(receipt.Volumes) == 0 {
+			return nil, ErrStorageChanged
+		}
+		s.receipt = volumeReceipt{Differential: receipt.Differential, Volumes: slices.Clone(receipt.Volumes)}
+		if receipt.Differential != "" {
+			if !validMD5(receipt.Differential) || volumeGroupID(receipt.Volumes) != receipt.Differential {
+				return nil, ErrStorageChanged
+			}
+			s.cacheBase = path.Join(base, "differential-"+receipt.Differential)
+		}
+		if err := checkDirs(root, path.Join(s.cacheBase, "cache")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if err := s.findIsolated(ctx, root); err != nil {
+			return nil, err
+		}
+		for i := range s.receipt.Volumes {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			v := &s.receipt.Volumes[i]
+			name := s.volumeName(i)
+			info, err := root.Lstat(name)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !singleRegular(info) || !validMD5(v.MD5) || info.Size() != v.Size || v.Size <= 0 {
+				continue
+			}
+			current := identifyVolume(info, v.MD5)
+			if current.Device != v.Device || current.Inode != v.Inode {
+				continue
+			}
+			if info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > completed.UnixNano() {
+				continue
+			}
+			if current.Changed != v.Changed || s.isolated[i] != "" {
+				// Removing an immutable flag changes ctime too. Only the same inode
+				// with a freshly checked digest can be offered again.
+				if err := verifyFile(ctx, root, name, v.Size, v.MD5); err != nil {
+					if errors.Is(err, ErrChecksum) {
+						continue
+					}
+					return nil, err
+				}
+				*v = current
+			}
+			s.volumes[name] = v
+		}
+	}
+	if len(s.volumes) == 0 {
+		return nil, nil
+	}
+	exe := path.Join(base, "game", storageExecutable(c.game))
+	info, err := root.Lstat(exe)
+	if err != nil {
+		return nil, err
+	}
+	if !singleRegular(info) || info.Size() == 0 {
+		return nil, ErrStorageChanged
+	}
+	s.files[exe] = identifyVolume(info, "")
+	if !s.legacy && s.receipt.Differential != "" {
+		target := path.Join(base, "target-game_files")
+		if err := s.remember(root, target); err != nil {
+			return nil, err
+		}
+		if s.files[target].Size > metadataLimit {
+			return nil, ErrStorageChanged
+		}
+		if err := verifyFile(ctx, root, target, s.files[target].Size, record.ManifestMD5); err != nil {
+			return nil, err
+		}
+	}
+	for _, dir := range []string{s.cacheBase, path.Join(s.cacheBase, "cache")} {
+		if err := s.remember(root, dir); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// A crash can leave a moved volume between Rename and unlink. Probe only
+// our one-level private directories. No random name authorizes deletion:
+// the receipt checks above still require the original inode and full digest.
+func (s *storageCandidate) findIsolated(ctx context.Context, root *os.Root) error {
+	// Both names are generated by crypto/rand.Text in removeCheckedVolume.
+	token := func(name string) bool {
+		return len(name) == 26 && strings.Trim(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") == ""
+	}
+	dir := path.Join(s.cacheBase, "cache")
+	entries, err := readStorageDir(root, dir)
+	if err != nil {
+		return err
+	}
+	ids := make(map[fileID]int, len(s.receipt.Volumes))
+	for i, v := range s.receipt.Volumes {
+		ids[fileID{v.Device, v.Inode}] = i
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		suffix, ok := strings.CutPrefix(entry.Name(), cleanupPrefix)
+		if !entry.IsDir() || !ok || !token(suffix) {
+			continue
+		}
+		private := path.Join(dir, entry.Name())
+		info, err := root.Lstat(private)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode().Perm() != 0700 {
+			continue
+		}
+		children, err := readStorageDir(root, private)
+		if err != nil {
+			return err
+		}
+		for _, child := range children {
+			if !child.Type().IsRegular() || !token(child.Name()) {
+				continue
+			}
+			full := path.Join(private, child.Name())
+			fi, err := root.Lstat(full)
+			if err != nil {
+				return err
+			}
+			i, ok := ids[idOf(fi)]
+			if !ok || !singleRegular(fi) || fi.Size() != s.receipt.Volumes[i].Size {
+				continue
+			}
+			if s.isolated == nil {
+				s.isolated = map[int]string{}
+			}
+			s.isolated[i] = full
+			s.files[private] = identifyVolume(info, "")
+		}
+	}
+	return nil
+}
+
+func volumeGroupID(volumes []verifiedVolume) string {
+	var b strings.Builder
+	for _, v := range volumes {
+		fmt.Fprintf(&b, "%s:%d\n", v.MD5, v.Size)
+	}
+	return sumMD5([]byte(b.String()))
+}
+
+func (s *storageCandidate) verifyVolumes(ctx context.Context, root *os.Root) error {
+	for i := range s.receipt.Volumes {
+		name := s.volumeName(i)
+		v := s.volumes[name]
+		if v == nil {
+			continue
+		}
+		f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			return errors.Join(err, f.Close())
+		}
+		if !singleRegular(info) || identifyVolume(info, v.MD5) != *v {
+			return errors.Join(ErrStorageChanged, f.Close())
+		}
+		hash := md5.New()
+		n, err := io.Copy(hash, &contextReader{ctx: ctx, r: f})
+		if err = errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		digest := hex.EncodeToString(hash.Sum(nil))
+		if n != v.Size || v.MD5 != "" && digest != v.MD5 {
+			return ErrStorageChanged
+		}
+		v.MD5 = digest
+	}
+	if id := s.receipt.Differential; id != "" && volumeGroupID(s.receipt.Volumes) != id {
+		return ErrStorageChanged
+	}
+	return nil
+}
+
+func (s *storageCandidate) saveLegacyReceipt(root *os.Root) (result error) {
+	saved := s.record
+	saved.Receipt = &s.receipt
+	data, err := json.Marshal(saved)
+	if err != nil {
+		return err
+	}
+	dir, err := root.OpenRoot(recordBase(saved))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	tmp := legacyReceiptFile + "." + rand.Text()
+	f, err := dir.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if result != nil {
+			result = errors.Join(result, dir.Remove(tmp))
+		}
+	}()
+	_, err = f.Write(data)
+	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+
+	// Darwin RENAME_EXCL publishes the complete file in one step, without
+	// overwriting another writer or leaving two links after a crash.
+	parent, err := dir.Open(".")
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	var rename func(int32, string, int32, string, uint32) int32
+	var errno func() *int32
+	purego.RegisterLibFunc(&rename, purego.RTLD_DEFAULT, "renameatx_np")
+	purego.RegisterLibFunc(&errno, purego.RTLD_DEFAULT, "__error")
+	const renameExclusive = 0x4
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	code := errno()
+	fd := int32(parent.Fd())
+	if rename(fd, tmp, fd, legacyReceiptFile, renameExclusive) != 0 {
+		return syscall.Errno(*code)
+	}
+	return nil
+}
+
+// CleanChannel requires the caller to hold launch.LockForUpdate. The game
+// lock below is held across revalidation, receipt persistence and removal.
+// After any result discard this channel's selection and rescan.
+func (s *StorageSnapshot) CleanChannel(ctx context.Context, game GameID) CleanupResult {
+	candidate := s.candidates[game]
+	if candidate == nil {
+		return CleanupResult{Err: ErrStorageChanged}
+	}
+	result := CleanupResult{Remaining: len(candidate.volumes)}
+	if err := ctx.Err(); err != nil {
+		result.Err = err
+		return result
+	}
+	c, err := openStorageChannel(s.directory, game, true)
+	if c == nil {
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			err = ErrStorageChanged
+		}
+		result.Err = err
+		return result
+	}
+	err = candidate.clean(ctx, c, &result)
+	result.Err = errors.Join(err, c.close())
+	return result
+}
+
+func (s *storageCandidate) clean(ctx context.Context, c *storageChannel, result *CleanupResult) error {
+	current, err := storageEvidence(ctx, c)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil || !reflect.DeepEqual(current, s) {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	root := c.root
+	if current.legacy {
+		if err := current.checkLegacyArchive(ctx, root, true); err != nil {
+			return err
+		}
+	}
+	// discoverLegacy already hashed the entire differential group under
+	// this lock. All other sources need a complete digest pass here.
+	if !current.legacy || current.receipt.Differential == "" {
+		if err := current.verifyVolumes(ctx, root); err != nil {
+			return err
+		}
+	}
+	// A large legacy archive can take time to verify. Recheck the selected
+	// path and recheck the complete snapshot before touching the first file.
+	if err := realAncestors(root.Name()); err != nil {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	parent, err := os.Lstat(path.Dir(root.Name()))
+	if err != nil || idOf(parent) != s.parent {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	reopened, err := os.Lstat(root.Name())
+	if err != nil || !reopened.IsDir() || identifyVolume(reopened, "") != s.files["."] {
+		return errors.Join(ErrStorageChanged, err)
+	}
+	for name, stamp := range s.files {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		info, err := root.Lstat(name)
+		if err != nil || identifyVolume(info, "") != stamp {
+			return errors.Join(ErrStorageChanged, err)
+		}
+	}
+	for name, v := range s.volumes {
+		info, err := root.Lstat(name)
+		if err != nil || !singleRegular(info) || identifyVolume(info, v.MD5) != *v {
+			return errors.Join(ErrStorageChanged, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if current.legacy {
+		if err := current.saveLegacyReceipt(root); err != nil {
+			return err
+		}
+	}
+	dir := path.Join(s.cacheBase, "cache")
+	cache, err := root.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	info, err := cache.Lstat(".")
+	if err != nil || identifyVolume(info, "") != s.files[dir] {
+		return errors.Join(ErrStorageChanged, err, cache.Close())
+	}
+	var failures error
+	for i := range s.receipt.Volumes {
+		if err := ctx.Err(); err != nil {
+			failures = errors.Join(failures, err)
+			break
+		}
+		full := s.volumeName(i)
+		v := s.volumes[full]
+		if v == nil {
+			continue
+		}
+		name := strings.TrimPrefix(full, dir+"/")
+		info, err := cache.Lstat(name)
+		if err != nil || !singleRegular(info) || identifyVolume(info, v.MD5) != *v {
+			failures = errors.Join(failures, ErrStorageChanged, err)
+			break
+		}
+		if s.isolated[i] != "" {
+			err = finishIsolatedVolume(cache, path.Base(packName(s.cacheBase, i)), name, info)
+		} else {
+			err = removeCheckedVolume(cache, name, info)
+		}
+		if err != nil {
+			failures = errors.Join(failures, err)
+			break
+		}
+		result.Removed++
+		result.Remaining--
+	}
+	return errors.Join(failures, cache.Close())
+}
