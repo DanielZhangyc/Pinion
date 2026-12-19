@@ -2,6 +2,7 @@ package download
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -191,7 +192,7 @@ func TestOwnershipActivation(t *testing.T) {
 }
 
 func TestOwnershipPatch(t *testing.T) {
-	for _, mode := range []string{"new", "root-retry"} {
+	for _, mode := range []string{"new", "root-retry", "root-replaced", "root-replaced-blocked", "root-sidecar", "full-retry", "full-replaced"} {
 		t.Run(mode, func(t *testing.T) {
 			m := storageManager(t)
 			root := installationRoot(t, m, Endfield)
@@ -212,18 +213,114 @@ func TestOwnershipPatch(t *testing.T) {
 			for i, pack := range p.Packs {
 				requireOK(t, m.fetchVolume(t.Context(), root, pack, packName(cache, i), &receipt.Volumes[i], nil))
 			}
-			if mode == "root-retry" {
+			full := mode == "full-retry" || mode == "full-replaced"
+			blocked := mode == "root-replaced-blocked"
+			replaced := mode == "root-replaced" || mode == "full-replaced" || blocked
+			exe := path.Join(base, "game/Endfield.exe")
+			replace := func(name string) {
+				t.Helper()
+				data, err := root.ReadFile(name)
+				requireOK(t, err)
+				requireOK(t, root.WriteFile("incoming", data, 0600))
+				requireOK(t, root.Rename("incoming", name))
+			}
+			if !full && mode != "new" {
 				requireOK(t, root.Mkdir("completed.json.tmp", 0700))
 			}
-			r, err := applyPatch(t.Context(), root, p, base, old, receipt, func(string, string, int64, int64) {})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r, err := applyPatch(ctx, root, p, base, old, receipt, func(stage, _ string, done, total int64) {
+				if full && stage == StageVerifying && done == total {
+					if replaced {
+						replace(exe)
+					} else {
+						cancel()
+					}
+				}
+			})
 			requireOK(t, lock.Close())
-			if mode == "root-retry" {
+			retry := p
+			if full {
+				if replaced && !errors.Is(err, ErrStorageChanged) || !replaced && !errors.Is(err, context.Canceled) {
+					t.Fatalf("unexpected patch result: %v", err)
+				}
+				requireGone(t, root, path.Join(base, "completed.json"))
+				// Same external manifest, now using the full ZIP instead of the patch.
+				var other string
+				retry, other = localPlan(t, root, Endfield, p.Version)
+				retry.Files, retry.ManifestMD5, retry.ManifestBytes = p.Files, p.ManifestMD5, p.ManifestBytes
+				requireOK(t, root.Rename(path.Join(other, "cache"), path.Join(base, "cache")))
+			} else if mode != "new" {
 				if err == nil {
 					t.Fatal("root commit succeeded")
 				}
 				requireGone(t, root, path.Join(base, proofName))
 				requireOK(t, root.Remove("completed.json.tmp"))
-				r, err = New(m.root).Install(t.Context(), p, nil)
+				pending, err := versionCompleted(root, base, p)
+				requireOK(t, err)
+				if pending == nil {
+					t.Fatal("missing pending record")
+				}
+				if replaced {
+					replace(exe)
+					if blocked {
+						requireOK(t, root.WriteFile(path.Join(base, proofName), []byte("unrelated"), 0600))
+					}
+				} else if mode == "root-sidecar" {
+					replace(path.Join(base, "game/package_files"))
+				}
+			}
+			if mode != "new" {
+				before, statErr := root.Lstat(exe)
+				requireOK(t, statErr)
+				r, err = New(m.root).Install(t.Context(), retry, nil)
+				after, statErr := root.Lstat(exe)
+				requireOK(t, statErr)
+				if !os.SameFile(before, after) {
+					t.Fatal("retry replaced matching executable")
+				}
+				requireBytes(t, root, exe, "endfield 2.0")
+				active, loadErr := New(m.root).LoadRecord(Endfield)
+				requireOK(t, loadErr)
+				for i, pack := range p.Packs {
+					requireOK(t, verifyFile(t.Context(), root, packName(cache, i), pack.Size, pack.MD5))
+				}
+				if replaced {
+					if !errors.Is(err, ErrStorageChanged) || active.ManifestMD5 != old.ManifestMD5 {
+						t.Errorf("activated conflicting program: active=%s err=%v", active.Version, err)
+					}
+					if blocked {
+						requireBytes(t, root, path.Join(base, proofName), "unrelated")
+					} else {
+						requireGone(t, root, path.Join(base, proofName))
+					}
+					if full {
+						requireGone(t, root, path.Join(base, "completed.json"))
+						for i, pack := range retry.Packs {
+							requireOK(t, verifyFile(t.Context(), root, packName(base, i), pack.Size, pack.MD5))
+						}
+					}
+					return
+				}
+				requireOK(t, err)
+				if active.ManifestMD5 != p.ManifestMD5 {
+					t.Fatal("retry did not activate target")
+				}
+				if mode == "root-sidecar" {
+					if r.CleanupWarning == nil {
+						t.Fatal("missing evidence warning")
+					}
+					requireGone(t, root, path.Join(base, proofName))
+					return
+				}
+				if full {
+					requireOK(t, r.CleanupWarning)
+					requireProof(t, root, base, "Endfield.exe", "config.ini")
+					for i := range retry.Packs {
+						requireGone(t, root, packName(base, i))
+					}
+					return
+				}
 			}
 			requireOK(t, err)
 			requireOK(t, r.CleanupWarning)

@@ -633,31 +633,19 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 		return record, err
 	}
 	if completed != nil {
-		if completed.Receipt != nil && completed.Receipt.Ownership != "" {
-			if _, err := gr.Lstat(path.Join(base, ownershipFile)); errors.Is(err, os.ErrNotExist) {
+		if completed.Receipt != nil && (completed.Receipt.Ownership != "" || completed.Receipt.Differential != "") {
+			// Only a matching published proof establishes prior activation.
+			// An unrelated file at that path must not bypass the checkpoint.
+			if _, err := readOwnership(gr, *completed, completed.Receipt.Ownership); err != nil {
 				plan.verified = make(installedFiles)
-			} else if err != nil {
-				return record, err
 			}
 		}
 		if err := verifyPlan(ctx, gr, plan, base, emit); err != nil {
 			return record, err
 		}
-		var proofErr error
-		if plan.verified != nil {
-			proofErr = plan.retryExtras(ctx, gr, base, completed.Receipt)
-			if ctx.Err() != nil {
-				return record, ctx.Err()
-			}
-			if proofErr != nil {
-				plan.verified = nil
-			}
-		}
 		// Retain the original source on a pointer retry, even if a different
 		// plan is now available. Reusing a version never authorizes deletion.
-		record, err = commitRecord(gr, plan, base, completed.Receipt, nil, completed.installationCutoff(), emit)
-		record.CleanupWarning = errors.Join(record.CleanupWarning, proofErr)
-		return record, err
+		return commitRecord(ctx, gr, plan, base, completed.Receipt, nil, completed.installationCutoff(), emit)
 	}
 	if plan.patch != nil {
 		if installed.Version != plan.patch.oldVersion || installed.ManifestMD5 != plan.patch.oldManifest {
@@ -756,45 +744,58 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 	if err := ctx.Err(); err != nil {
 		return record, err
 	}
-	return commitRecord(gr, plan, base, receipt, written, 0, emit)
+	return commitRecord(ctx, gr, plan, base, receipt, written, 0, emit)
 }
 
 func recordBase(record Record) string {
 	return path.Join("versions", filepath.Base(filepath.Dir(record.Directory)))
 }
 
-func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt, written installedFiles, installedNS int64, emit func(string, string, int64, int64)) (Record, error) {
+func commitRecord(ctx context.Context, root *os.Root, plan Plan, base string, receipt *volumeReceipt, written installedFiles, installedNS int64, emit func(string, string, int64, int64)) (Record, error) {
 	record := Record{Game: plan.Game, Version: plan.Version, Directory: filepath.Join(root.Name(), base, "game"), CompletedAt: time.Now().UTC(), ManifestMD5: plan.ManifestMD5, Receipt: receipt}
 	record.InstalledNS = installedNS
 	var resumeErr error
-	var patchExe string
-	var program verifiedVolume
-	if written != nil {
-		if receipt.Differential != "" {
-			for _, f := range plan.Files {
-				if strings.EqualFold(f.Path, storageExecutable(plan.Game)) {
-					patchExe = f.Path
-					break
+	// A full download may reuse an executable left by a failed patch.
+	// Match its checkpoint by target, independently of the new source.
+	exe := storageExecutable(plan.Game)
+	if _, ok := plan.verified[exe]; plan.verified != nil && !ok {
+		for _, f := range plan.Files {
+			if strings.EqualFold(f.Path, exe) {
+				if _, ok := plan.verified[f.Path]; !ok {
+					return record, ErrStorageChanged
 				}
+				exe = f.Path
+				break
 			}
 		}
-		resumeErr = receipt.excludeUnwritten(root, base, written, plan.verified, patchExe)
-		if errors.Is(resumeErr, ErrStorageChanged) {
-			return record, resumeErr
-		}
-		if patchExe != "" {
-			program = plan.verified[patchExe]
-			program.MD5 = ""
-			if stamp, ok := written[path.Join(base, "game", patchExe)]; ok && stamp != program {
-				return record, ErrStorageChanged
-			}
-		}
+	}
+	program, checked := plan.verified[exe]
+	program.MD5 = ""
+	if written != nil {
+		resumeErr = receipt.excludeUnwritten(root, base, written, plan.verified, exe)
+	} else if checked {
+		// A failed root switch left the version record and the writer's
+		// checkpoint, but no published ownership proof.
+		resumeErr = make(installedFiles).resume(root, base, installedFiles{exe: program}, receipt.Aliases, exe)
+	}
+	if errors.Is(resumeErr, ErrStorageChanged) {
+		return record, resumeErr
+	}
+	if stamp, ok := written[path.Join(base, "game", exe)]; ok && receipt.Differential != "" && stamp != program {
+		return record, ErrStorageChanged
 	}
 	// Commit the expected digest first. The proof itself is published only
 	// after switching the root, never for a pending version alone.
 	var proof []byte
 	var proofErr error
-	if plan.verified != nil {
+	rebuild := plan.verified != nil && written == nil && receipt.Ownership != ""
+	if rebuild {
+		proofErr = plan.retryExtras(ctx, root, base, receipt)
+		if ctx.Err() != nil {
+			return record, ctx.Err()
+		}
+	}
+	if proofErr == nil && (written != nil || rebuild) {
 		proof, proofErr = encodeOwnership(root, record, plan.verified)
 	}
 	if written != nil && proofErr == nil {
@@ -808,7 +809,7 @@ func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt,
 	for _, name := range []string{path.Join(base, "completed.json"), "completed.json"} {
 		// An executable replaced after verification cannot be activated
 		// simply by excluding it from the installation proof.
-		if patchExe != "" {
+		if checked {
 			same, err := sameMember(root, base, storageExecutable(plan.Game), program)
 			if err != nil || !same {
 				return record, errors.Join(ErrStorageChanged, err)

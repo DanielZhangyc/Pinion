@@ -676,7 +676,7 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
-	return commitRecord(root, p, base, receipt, written, 0, emit)
+	return commitRecord(ctx, root, p, base, receipt, written, 0, emit)
 }
 
 func discardPatchOutput(root *os.Root, name string, produced verifiedVolume) error {

@@ -90,7 +90,7 @@ func (written installedFiles) saveInterrupted(root *os.Root, base string, result
 
 // Checkpoints can corroborate an already verified member, never supply a
 // path to open. A copied or changed file must not inherit its old stamp.
-func (written installedFiles) resume(root *os.Root, base string, verified installedFiles, aliases map[string]string, patchExe string) error {
+func (written installedFiles) resume(root *os.Root, base string, verified installedFiles, aliases map[string]string, exe string) error {
 	entries, err := readStorageDir(root, base)
 	if err != nil {
 		return err
@@ -129,20 +129,20 @@ func (written installedFiles) resume(root *os.Root, base string, verified instal
 			v.MD5 = ""
 			if ok && known && v == stamp {
 				written[path.Join(base, "game", rel)] = stamp
-			} else if ok && patchExe != "" && rel == patchExe {
+			} else if ok && rel == exe {
 				previousProgram = true
 			}
 		}
 	}
 	// A failed patch may already have published its program. On retry a
 	// replacement must not pass as a preexisting, unowned manifest match.
-	if previousProgram && written[path.Join(base, "game", patchExe)].Inode == 0 {
+	if previousProgram && written[path.Join(base, "game", exe)].Inode == 0 {
 		return ErrStorageChanged
 	}
 	return nil
 }
 
-func (r *volumeReceipt) excludeUnwritten(root *os.Root, base string, written, verified installedFiles, patchExe string) error {
+func (r *volumeReceipt) excludeUnwritten(root *os.Root, base string, written, verified installedFiles, exe string) error {
 	for name, rel := range r.Aliases {
 		if original, ok := written[path.Join(base, "game", name)]; ok {
 			written[path.Join(base, "game", rel)] = original
@@ -151,7 +151,7 @@ func (r *volumeReceipt) excludeUnwritten(root *os.Root, base string, written, ve
 	var err error
 	for rel := range verified {
 		if _, ok := written[path.Join(base, "game", rel)]; !ok {
-			err = written.resume(root, base, verified, r.Aliases, patchExe)
+			err = written.resume(root, base, verified, r.Aliases, exe)
 			break
 		}
 	}

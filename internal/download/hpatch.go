@@ -18,9 +18,9 @@ import (
 //go:embed assets/pinion-hpatch
 var hpatchHelper []byte
 
-// applyHDiff creates out exclusively; the caller owns its staging directory and
-// must discard partial output on error, including cancellation. The manifest MD5
-// must still be checked by the caller before publishing the new version.
+// Keep the exclusive output descriptor in the parent until the helper exits.
+// Even a killed helper cannot strand a partial output without a writer identity.
+// The caller still checks the final size and manifest MD5 before publication.
 func applyHDiff(ctx context.Context, old, diff, out string, expectedSize int64, produced ...*verifiedVolume) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -36,19 +36,37 @@ func applyHDiff(ctx context.Context, old, diff, out string, expectedSize int64, 
 	if err != nil {
 		return fmt.Errorf("准备 HDiff 合成组件：%w", err)
 	}
-	command := exec.CommandContext(ctx, helper, old, diff, out, strconv.FormatInt(expectedSize, 10))
-	output, err := command.CombinedOutput()
-	if ctx.Err() != nil {
-		return ctx.Err()
+	dir, err := os.OpenRoot(filepath.Dir(out))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	name := filepath.Base(out)
+	file, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("output path already exists: %w", err)
 	}
 	if err != nil {
-		return fmt.Errorf("HDiff 合成失败：%w：%s", err, strings.TrimSpace(string(output)))
+		return err
+	}
+	command := exec.CommandContext(ctx, helper, old, diff, strconv.FormatInt(expectedSize, 10))
+	command.ExtraFiles = []*os.File{file} // fd 3 in pinion-hpatch
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	} else if err != nil {
+		err = fmt.Errorf("HDiff 合成失败：%w：%s", err, strings.TrimSpace(string(output)))
+	}
+	info, statErr := file.Stat()
+	err = errors.Join(err, file.Close())
+	if statErr != nil {
+		return errors.Join(err, statErr)
+	}
+	stamp := identifyVolume(info, "")
+	if err != nil {
+		return errors.Join(err, discardPatchOutput(dir, name, stamp))
 	}
 	if len(produced) != 0 {
-		stamp := verifiedVolume{Size: expectedSize}
-		if _, err := fmt.Sscanf(string(output), "%d %d %d", &stamp.Device, &stamp.Inode, &stamp.Changed); err != nil {
-			return fmt.Errorf("HDiff output identity: %w", err)
-		}
 		*produced[0] = stamp
 	}
 	return nil

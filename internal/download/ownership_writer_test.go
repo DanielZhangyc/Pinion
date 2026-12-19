@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path"
 	"strings"
 	"syscall"
@@ -21,23 +23,45 @@ import (
 
 // Use the normal read/cancellation boundaries, as in cancelAfterRemoval.
 // Replace an open Go output before its writer closes, or the helper's output
-// immediately on its return. Never cancel or substitute a verification result.
+// immediately on its return. Pause at that same boundary when requested.
 type swapPatchOutput struct {
 	context.Context
-	root    *os.Root
-	name    string
-	swapped bool
-	err     error
+	root      *os.Root
+	name      string
+	swapped   bool
+	err       error
+	cancel    context.CancelFunc
+	pauseOnly bool
+	size      int64
 }
 
 func (c *swapPatchOutput) Err() error {
-	if !c.swapped && c.err == nil {
+	if !c.swapped && c.size == 0 && c.err == nil {
 		dir := path.Dir(c.name)
 		var entries []os.DirEntry
 		entries, c.err = readStorageDir(c.root, dir)
 		for _, entry := range entries {
 			if strings.HasSuffix(entry.Name(), "-"+path.Base(c.name)) {
+				// The helper output now exists before the child starts.
+				// Exercise the boundary after it has actually written.
+				if path.Base(c.name) == "2.tmp" {
+					info, err := entry.Info()
+					if err != nil {
+						c.err = err
+						break
+					}
+					if info.Size() == 0 {
+						continue
+					}
+					c.size = info.Size()
+				}
 				c.name = path.Join(dir, entry.Name())
+				if c.cancel != nil {
+					c.cancel()
+				}
+				if c.pauseOnly {
+					break
+				}
 				c.err = c.root.Rename("incoming", c.name)
 				c.swapped = c.err == nil
 				break
@@ -65,8 +89,12 @@ func patchList(t *testing.T, files ...File) []byte {
 	return data
 }
 
-// One archive exercises replacement, copying the unchanged config, and an
-// uncompressed HDIFFSF20 step that copies "settings" and appends '!'.
+// One uncompressed HDIFFSF20 step copies "settings" and appends '!'.
+func settingsPatch() []byte {
+	return append([]byte("HDIFFSF20&\x00"), 9, 8, 2, 7, 10, 0, 6, 1, 0, 0, 8, 0, 1, 0, 8, '!')
+}
+
+// One archive exercises replacement, copying the unchanged config and HDiff.
 func writerPatch(t *testing.T, root *os.Root, old Record) (Plan, string) {
 	t.Helper()
 	file := func(name, data string) File {
@@ -76,7 +104,6 @@ func writerPatch(t *testing.T, root *os.Root, old Record) (Plan, string) {
 	config := file("config.ini", "settings")
 	asset := file("asset.bin", "settings!")
 	const patchName = "vfs_files/vfs_patch/asset.hdiff"
-	diff := append([]byte("HDIFFSF20&\x00"), 9, 8, 2, 7, 10, 0, 6, 1, 0, 0, 8, 0, 1, 0, 8, '!')
 	pp := &patchPlan{oldVersion: old.Version, oldManifest: old.ManifestMD5, v2: true,
 		manifest: patchList(t, exe, config, asset), recipes: map[string]patchRecipe{
 			exe.Path:   {archive: exe.Path},
@@ -91,7 +118,7 @@ func writerPatch(t *testing.T, root *os.Root, old Record) (Plan, string) {
 		name string
 		data []byte
 	}{
-		{exe.Path, []byte("endfield 2.0")}, {patchName, diff}, {"package_files", patchList(t, exe)}, {"game_files", nil},
+		{exe.Path, []byte("endfield 2.0")}, {patchName, settingsPatch()}, {"package_files", patchList(t, exe)}, {"game_files", nil},
 	} {
 		out, err := w.Create(entry.name)
 		requireOK(t, err)
@@ -125,7 +152,7 @@ func writerPatch(t *testing.T, root *os.Root, old Record) (Plan, string) {
 }
 
 func TestOwnershipPatchWriters(t *testing.T) {
-	for i, kind := range []string{"replace", "copy", "synthesize", "normal", "published", "verified"} {
+	for i, kind := range []string{"replace", "copy", "synthesize", "normal", "published", "verified", "pause", "pause-swap"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Setenv(paths.DataRootEnvironment, t.TempDir())
 			m := storageManager(t)
@@ -144,7 +171,16 @@ func TestOwnershipPatchWriters(t *testing.T) {
 				requireOK(t, m.fetchVolume(t.Context(), root, pack, packName(cache, j), &receipt.Volumes[j], nil))
 			}
 			ctx := t.Context()
+			pause := kind == "pause" || kind == "pause-swap"
+			if pause {
+				i = 2
+			}
 			swap := &swapPatchOutput{Context: ctx, root: root, name: path.Join(base, "patch-staging", fmt.Sprintf("%d.tmp", i))}
+			if pause {
+				swap.Context, swap.cancel = context.WithCancel(ctx)
+				defer swap.cancel()
+				swap.pauseOnly = kind == "pause"
+			}
 			late := kind == "published" || kind == "verified"
 			if late {
 				i = 0
@@ -176,7 +212,13 @@ func TestOwnershipPatchWriters(t *testing.T) {
 				}
 				return
 			}
-			if !swap.swapped {
+			if (pause || kind == "synthesize") && swap.size != p.Files[2].Size {
+				t.Fatalf("helper wrote %d bytes", swap.size)
+			}
+			if pause && !errors.Is(err, context.Canceled) {
+				t.Fatalf("did not pause with an HDiff output: %v", err)
+			}
+			if !swap.pauseOnly && !swap.swapped {
 				t.Fatalf("swap was not reached: %v", err)
 			}
 			if err == nil {
@@ -184,10 +226,17 @@ func TestOwnershipPatchWriters(t *testing.T) {
 				requireOK(t, readErr)
 				t.Fatalf("replacement published, proof stamp for %s: %+v", p.Files[i].Path, files[p.Files[i].Path])
 			}
-			if !errors.Is(err, ErrStorageChanged) {
+			if !pause && !errors.Is(err, ErrStorageChanged) {
 				t.Fatal(err)
 			}
-			requireOK(t, verifyFile(t.Context(), root, swap.name, p.Files[i].Size, p.Files[i].MD5))
+			var foreign os.FileInfo
+			if swap.pauseOnly {
+				requireGone(t, root, swap.name)
+			} else {
+				requireOK(t, verifyFile(t.Context(), root, swap.name, p.Files[i].Size, p.Files[i].MD5))
+				foreign, err = root.Lstat(swap.name)
+				requireOK(t, err)
+			}
 			requireGone(t, root, path.Join(base, proofName))
 			requireGone(t, root, path.Join(base, "completed.json"))
 			for j, pack := range p.Packs {
@@ -198,8 +247,6 @@ func TestOwnershipPatchWriters(t *testing.T) {
 			if current.ManifestMD5 != old.ManifestMD5 {
 				t.Fatal("replaced active version")
 			}
-			foreign, err := root.Lstat(swap.name)
-			requireOK(t, err)
 			requireOK(t, lock.Close())
 			next := New(m.root)
 			reopened := installationRoot(t, next, Endfield)
@@ -236,10 +283,13 @@ func TestOwnershipPatchWriters(t *testing.T) {
 				requireOK(t, next.fetchVolume(t.Context(), reopened, pack, packName(cache, j), &receipt.Volumes[j], nil))
 			}
 			retried, err := applyPatch(t.Context(), reopened, p, base, current, receipt, emit)
-			if now, err := reopened.Lstat(swap.name); err != nil || !os.SameFile(now, foreign) {
+			if swap.pauseOnly {
+				requireGone(t, reopened, swap.name)
+			} else if now, err := reopened.Lstat(swap.name); err != nil || !os.SameFile(now, foreign) {
 				t.Fatalf("retry removed foreign output: %v", err)
+			} else {
+				requireOK(t, verifyFile(t.Context(), reopened, swap.name, p.Files[i].Size, p.Files[i].MD5))
 			}
-			requireOK(t, verifyFile(t.Context(), reopened, swap.name, p.Files[i].Size, p.Files[i].MD5))
 			if late {
 				if !errors.Is(err, ErrStorageChanged) {
 					t.Fatalf("retry accepted replaced program: %v", err)
@@ -267,6 +317,49 @@ func TestOwnershipPatchWriters(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOwnershipPatchShortWrite(t *testing.T) {
+	// Reproduce an interrupted helper with a real short write. The limit
+	// applies only to this test subprocess and its HDiff child.
+	if os.Getenv("PINION_TEST_PATCH_LIMIT") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOwnershipPatchShortWrite$", "-test.v")
+		cmd.Env = append(os.Environ(), "PINION_TEST_PATCH_LIMIT=1")
+		output, err := cmd.CombinedOutput()
+		t.Logf("%s", output)
+		requireOK(t, err)
+		return
+	}
+	t.Setenv(paths.DataRootEnvironment, t.TempDir())
+	layout, err := paths.Resolve()
+	requireOK(t, err)
+	_, err = deployHPatchHelper(layout.Data)
+	requireOK(t, err)
+	root := installationRoot(t, storageManager(t), Endfield)
+	const name = "attempt-2.tmp"
+	source, delta, output := path.Join(root.Name(), "source"), path.Join(root.Name(), "delta"), path.Join(root.Name(), name)
+	requireOK(t, root.WriteFile("source", []byte("settings"), 0600))
+	requireOK(t, root.WriteFile("delta", settingsPatch(), 0600))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pause := &swapPatchOutput{Context: ctx, root: root, name: "2.tmp", cancel: cancel, pauseOnly: true}
+	var original syscall.Rlimit
+	requireOK(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &original))
+	limited := original
+	limited.Cur = 4
+	signal.Ignore(syscall.SIGXFSZ)
+	requireOK(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limited))
+	var stamp verifiedVolume
+	err = applyHDiff(pause, source, delta, output, 9, &stamp)
+	requireOK(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &original))
+	requireOK(t, pause.err)
+	if !errors.Is(err, context.Canceled) || pause.size != 4 {
+		t.Fatalf("expected pause with 4 of 9 bytes, got %d, %v", pause.size, err)
+	}
+	t.Logf("paused with %d of 9 bytes written", pause.size)
+	requireGone(t, root, name)
+	requireOK(t, applyHDiff(t.Context(), source, delta, output, 9, &stamp))
+	requireBytes(t, root, name, "settings!")
 }
 
 func TestOwnershipVerifiedRename(t *testing.T) {

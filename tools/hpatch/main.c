@@ -100,15 +100,19 @@ int main(int argc, char **argv) {
         if (diff.fd >= 0) close(diff.fd);
         return result;
     }
-    if (argc != 5) return fail("usage: pinion-hpatch old diff new expected-size");
+    if (argc != 4) return fail("usage: pinion-hpatch old diff expected-size (output on fd 3)");
     char *size_end = NULL;
     errno = 0;
-    uintmax_t expected = strtoumax(argv[4], &size_end, 10);
-    if (argv[4][0] < '0' || argv[4][0] > '9' || !size_end || *size_end != '\0' || errno || expected > INT64_MAX)
+    uintmax_t expected = strtoumax(argv[3], &size_end, 10);
+    if (argv[3][0] < '0' || argv[3][0] > '9' || !size_end || *size_end != '\0' || errno || expected > INT64_MAX)
         return fail("invalid expected output size");
-    struct stat existing;
-    if (lstat(argv[3], &existing) == 0 || errno != ENOENT)
-        return fail("output path already exists or cannot be inspected");
+    // The parent created this file exclusively and retains its descriptor
+    // through cancellation. Never open or unlink a potentially replaced name.
+    struct stat produced;
+    output.fd = 3;
+    if (fstat(output.fd, &produced) != 0 || !S_ISREG(produced.st_mode) ||
+        produced.st_nlink != 1 || produced.st_size != 0)
+        return fail("invalid output descriptor");
     if (open_input(argv[1], &old, &old_stream) || open_input(argv[2], &diff, &diff_stream)) goto done;
     if (inspect(&diff_stream, &info)) goto done;
     if (info.newDataSize != expected) {
@@ -125,12 +129,6 @@ int main(int argc, char **argv) {
         fail("cannot allocate patch cache");
         goto done;
     }
-    // Never truncate or replace an existing path, including a symlink.
-    output.fd = open(argv[3], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (output.fd < 0) {
-        fail("cannot exclusively create output");
-        goto done;
-    }
     hpatch_TStreamOutput new_stream = {&output, info.newDataSize, NULL, write_output};
     if (!patch_single_compressed_diff(&new_stream, &old_stream, &diff_stream,
                                      info.diffDataPos, info.uncompressedSize, 0, NULL,
@@ -143,17 +141,9 @@ int main(int argc, char **argv) {
         fail("cannot sync output");
         goto done;
     }
-    // Report the actual writer's identity, never a fresh lookup of argv[3].
-    struct stat produced;
     if (fstat(output.fd, &produced) != 0 || !S_ISREG(produced.st_mode) ||
         produced.st_nlink != 1 || produced.st_size != (off_t)expected) {
         fail("cannot verify output identity");
-        goto done;
-    }
-    if (printf("%" PRId64 " %" PRIu64 " %" PRId64 "\n", (int64_t)produced.st_dev,
-               (uint64_t)produced.st_ino, (int64_t)produced.st_ctimespec.tv_sec * 1000000000
-               + produced.st_ctimespec.tv_nsec) < 0 || fflush(stdout) != 0) {
-        fail("cannot report output identity");
         goto done;
     }
     result = 0;
@@ -162,7 +152,5 @@ done:
     if (old.fd >= 0) close(old.fd);
     if (diff.fd >= 0) close(diff.fd);
     if (output.fd >= 0 && close(output.fd) != 0) result = fail("cannot close output");
-    // The caller owns the staging directory, including partial output on failure
-    // or process cancellation. Never unlink a path another process may replace.
     return result;
 }
