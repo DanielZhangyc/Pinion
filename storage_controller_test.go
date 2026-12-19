@@ -400,6 +400,9 @@ func (v *storageView) failures(t *testing.T) {
 	t.Setenv(paths.DataRootEnvironment, "relative")
 	v.request(t, "刷新")
 	v.need(t, "扫描存储空间失败")
+	if v.d.jobs["arknights"].state.CleanupWarning == "" {
+		t.Fatal("failed scan cleared the update warning")
+	}
 	v.shot(t, "12-scan-failed")
 	t.Setenv(paths.DataRootEnvironment, data)
 	v.request(t, "重试")
@@ -409,6 +412,9 @@ func (v *storageView) failures(t *testing.T) {
 	storageOK(t, os.Symlink(filepath.Base(marker)+".saved", marker))
 	v.request(t, "刷新")
 	v.need(t, "部分目录读取失败，已显示其余统计")
+	if v.d.jobs["endfield"].state.CleanupWarning == "" {
+		t.Fatal("unreadable channel lost its warning")
+	}
 	v.need(t, "未知")
 	v.shot(t, "13-partial")
 	storageOK(t, os.Remove(marker))
@@ -475,6 +481,9 @@ func (v *storageView) locks(t *testing.T) {
 	for _, g := range []download.GameID{download.Endfield, download.Arknights} {
 		_, err := os.Stat(v.pack(g))
 		storageOK(t, err)
+		if v.d.jobs[string(g)].state.CleanupWarning == "" {
+			t.Fatalf("busy channel %s lost its warning", g)
+		}
 	}
 	if _, err := os.Stat(v.pack(download.ArknightsBilibili)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
@@ -497,6 +506,23 @@ func (v *storageView) locks(t *testing.T) {
 	}
 	v.align(t, "Pinion 数据总占用", 143)
 	v.shot(t, "16-changed")
+	v.click(t, "明日方舟（官服）")
+	v.need(t, "已选 0 项")
+	v.click(t, "明日方舟")
+	v.visible(t, "启动游戏")
+	v.shot(t, "17-changed-launch")
+	if v.HasText("仍有残留下载包") || v.d.jobs["arknights"].state.CleanupWarning != "" {
+		t.Error("official update warning survived automatic rescan after the last volume was replaced")
+	}
+	v.click(t, "启动游戏")
+	if v.launched != "arknights" {
+		t.Fatalf("official launch action dispatched %q", v.launched)
+	}
+	v.click(t, "明日方舟：终末地")
+	v.need(t, "安装已完成，仍有残留下载包，可在设置「存储空间」清理")
+	v.click(t, "设置")
+	v.request(t, "展开")
+	v.align(t, "Pinion 数据总占用", 143)
 	for _, action := range []string{"directory", "page", "collapse"} {
 		v.visible(t, "刷新")
 		mygo.RunOnMain(func() {
@@ -527,6 +553,26 @@ func (v *storageView) locks(t *testing.T) {
 		v.need(t, "Pinion 数据总占用")
 	}
 	t.Log("replacement retained; directory switch, leave and collapse cancelled scans")
+
+	// No cleanup request here. A refresh alone should reconcile the warning
+	// once the only remaining volume has been moved out of the cache.
+	last := v.pack(download.Endfield)
+	moved := filepath.Join(filepath.Dir(v.d.directory), "moved.zip.002")
+	storageOK(t, os.Rename(last, moved))
+	v.request(t, "刷新")
+	v.need(t, "暂无可清理的已完成下载缓存")
+	v.click(t, "明日方舟：终末地")
+	v.visible(t, "启动游戏")
+	if v.HasText("仍有残留下载包") || v.d.jobs["endfield"].state.CleanupWarning != "" {
+		t.Error("Endfield install warning survived refresh after the last volume was moved away")
+	}
+	_, err = os.Stat(moved)
+	storageOK(t, err)
+	data, err = os.ReadFile(target)
+	storageOK(t, err)
+	if string(data) != "later writer" {
+		t.Fatal("replacement changed after refresh")
+	}
 }
 
 // Find the status in this row, ignoring a matching global feedback message
