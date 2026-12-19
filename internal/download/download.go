@@ -87,11 +87,15 @@ type Progress struct {
 }
 
 type Record struct {
-	Game        GameID    `json:"game"`
-	Version     string    `json:"version"`
-	Directory   string    `json:"directory"`
-	CompletedAt time.Time `json:"completed_at"`
-	ManifestMD5 string    `json:"manifest_md5"`
+	Game        GameID         `json:"game"`
+	Version     string         `json:"version"`
+	Directory   string         `json:"directory"`
+	CompletedAt time.Time      `json:"completed_at"`
+	ManifestMD5 string         `json:"manifest_md5"`
+	Receipt     *volumeReceipt `json:"volume_receipt,omitempty"`
+	// CleanupWarning is transient. Both completion records are committed even
+	// when some verified downloads could not be removed.
+	CleanupWarning error `json:"-"`
 }
 
 type Manager struct {
@@ -618,11 +622,13 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 	if err != nil {
 		return record, err
 	}
-	if completed {
+	if completed != nil {
 		if err := verifyPlan(ctx, gr, plan, base, emit); err != nil {
 			return record, err
 		}
-		return commitRecord(gr, plan, base, emit)
+		// Retain the original source on a pointer retry, even if a different
+		// plan is now available. Reusing a version never authorizes deletion.
+		return commitRecord(gr, plan, base, completed.Receipt, false, emit)
 	}
 	if plan.patch != nil {
 		if installed.Version != plan.patch.oldVersion || installed.ManifestMD5 != plan.patch.oldManifest {
@@ -653,9 +659,10 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 	}
 	emit(StageDownloading, "", 0, plan.DownloadBytes)
 	var downloaded int64
+	receipt := &volumeReceipt{Volumes: make([]verifiedVolume, len(plan.Packs))}
 	for i, p := range plan.Packs {
 		name := packName(base, i)
-		if err := m.fetchPack(ctx, gr, p, name, func(n int64) { emit(StageDownloading, path.Base(name), downloaded+n, plan.DownloadBytes) }); err != nil {
+		if err := m.fetchVolume(ctx, gr, p, name, &receipt.Volumes[i], func(n int64) { emit(StageDownloading, path.Base(name), downloaded+n, plan.DownloadBytes) }); err != nil {
 			return record, fmt.Errorf("package %d: %w", i+1, err)
 		}
 		downloaded += p.Size
@@ -714,15 +721,15 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 	if err := ctx.Err(); err != nil {
 		return record, err
 	}
-	return commitRecord(gr, plan, base, emit)
+	return commitRecord(gr, plan, base, receipt, true, emit)
 }
 
 func recordBase(record Record) string {
 	return path.Join("versions", filepath.Base(filepath.Dir(record.Directory)))
 }
 
-func commitRecord(root *os.Root, plan Plan, base string, emit func(string, string, int64, int64)) (Record, error) {
-	record := Record{plan.Game, plan.Version, filepath.Join(root.Name(), base, "game"), time.Now().UTC(), plan.ManifestMD5}
+func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt, cleanup bool, emit func(string, string, int64, int64)) (Record, error) {
+	record := Record{Game: plan.Game, Version: plan.Version, Directory: filepath.Join(root.Name(), base, "game"), CompletedAt: time.Now().UTC(), ManifestMD5: plan.ManifestMD5, Receipt: receipt}
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return record, err
@@ -733,31 +740,34 @@ func commitRecord(root *os.Root, plan Plan, base string, emit func(string, strin
 	if err := atomicWrite(root, "completed.json", data); err != nil {
 		return record, err
 	}
+	if cleanup {
+		record.CleanupWarning = receipt.removeVerified(root, base)
+	}
 	emit(StageCompleted, "", plan.DownloadBytes, plan.DownloadBytes)
 	return record, nil
 }
 
-func versionCompleted(root *os.Root, base string, plan Plan) (bool, error) {
+func versionCompleted(root *os.Root, base string, plan Plan) (*Record, error) {
 	name := path.Join(base, "completed.json")
 	if err := regular(root, name); err != nil {
-		return false, err
+		return nil, err
 	}
 	data, err := root.ReadFile(name)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	var record Record
 	if err := json.Unmarshal(data, &record); err != nil {
-		return false, err
+		return nil, err
 	}
 	if record.Game != plan.Game || record.Version != plan.Version || record.ManifestMD5 != plan.ManifestMD5 ||
 		record.CompletedAt.IsZero() || record.Directory != filepath.Join(root.Name(), base, "game") {
-		return false, errors.New("version completion record mismatch")
+		return nil, errors.New("version completion record mismatch")
 	}
-	return true, nil
+	return &record, nil
 }
 
 func verifyPlan(ctx context.Context, root *os.Root, plan Plan, base string, emit func(string, string, int64, int64)) error {
@@ -1039,6 +1049,10 @@ func (w *progressWriter) Write(b []byte) (int, error) {
 }
 
 func (m *Manager) fetchPack(ctx context.Context, root *os.Root, p Pack, name string, report func(int64)) error {
+	return m.fetchVolume(ctx, root, p, name, &verifiedVolume{}, report)
+}
+
+func (m *Manager) fetchVolume(ctx context.Context, root *os.Root, p Pack, name string, volume *verifiedVolume, report func(int64)) error {
 	info, err := root.Lstat(name)
 	if err == nil {
 		if !info.Mode().IsRegular() {
@@ -1052,6 +1066,7 @@ func (m *Manager) fetchPack(ctx context.Context, root *os.Root, p Pack, name str
 			}
 			return err
 		}
+		*volume = identifyVolume(info, p.MD5)
 		if report != nil {
 			report(p.Size)
 		}
@@ -1135,7 +1150,15 @@ func (m *Manager) fetchPack(ctx context.Context, root *os.Root, p Pack, name str
 		}
 		return err
 	}
-	return root.Rename(part, name)
+	if err := root.Rename(part, name); err != nil {
+		return err
+	}
+	info, err = f.Stat()
+	if err != nil {
+		return err
+	}
+	*volume = identifyVolume(info, p.MD5)
+	return nil
 }
 
 func extractOne(ctx context.Context, root *os.Root, zf *zip.File, dest, temporary string, report func(int64)) error {

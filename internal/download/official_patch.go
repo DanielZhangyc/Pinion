@@ -555,6 +555,7 @@ func (m *Manager) installPatch(ctx context.Context, root *os.Root, p Plan, base 
 		return empty, fmt.Errorf("insufficient disk space: need %d bytes", required)
 	}
 	var done int64
+	receipt := &volumeReceipt{Differential: pp.identity, Volumes: make([]verifiedVolume, len(p.Packs))}
 	for i, pack := range p.Packs {
 		// Signed URLs can expire while a previous volume downloads. Refresh
 		// before every volume, preserving the MD5-qualified partial bytes.
@@ -566,12 +567,18 @@ func (m *Manager) installPatch(ctx context.Context, root *os.Root, p Plan, base 
 		pack = fresh[i]
 		name := packName(cache, i)
 		emit(StageDownloading, path.Base(name), done, p.DownloadBytes)
-		if err := m.fetchPack(ctx, root, pack, name, func(n int64) { emit(StageDownloading, path.Base(name), done+n, p.DownloadBytes) }); err != nil {
+		if err := m.fetchVolume(ctx, root, pack, name, &receipt.Volumes[i], func(n int64) { emit(StageDownloading, path.Base(name), done+n, p.DownloadBytes) }); err != nil {
 			return empty, err
 		}
 		done += pack.Size
 	}
-	local := &localArchive{root: root, packs: p.Packs, base: cache}
+	return applyPatch(ctx, root, p, base, old, receipt, emit)
+}
+
+func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Record, receipt *volumeReceipt, emit func(string, string, int64, int64)) (Record, error) {
+	var empty Record
+	pp := p.patch
+	local := &localArchive{root: root, packs: p.Packs, base: patchCacheBase(base, pp)}
 	defer local.Close()
 	zr, err := zip.NewReader(local, p.DownloadBytes)
 	if err != nil {
@@ -597,7 +604,7 @@ func (m *Manager) installPatch(ctx context.Context, root *os.Root, p Plan, base 
 	if err := checkPackageFiles(ctx, entries, pp.password, p); err != nil {
 		return empty, err
 	}
-	done = 0
+	var done int64
 	emit(StageExtracting, "", 0, p.UnpackedBytes)
 	for i, f := range p.Files {
 		dest := path.Join(base, "game", f.Path)
@@ -668,7 +675,7 @@ func (m *Manager) installPatch(ctx context.Context, root *os.Root, p Plan, base 
 	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
-	return commitRecord(root, p, base, emit)
+	return commitRecord(root, p, base, receipt, true, emit)
 }
 
 func writePatchSidecars(ctx context.Context, root *os.Root, p Plan, base string, entries map[string]*zip.File) error {
