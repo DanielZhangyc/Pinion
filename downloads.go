@@ -99,7 +99,6 @@ func startDownloads(window *mygo.Window, screen *app.App, store *settings.Store)
 	d := &downloads{window: window, screen: screen, store: store, ctx: ctx, jobs: make(map[string]*downloadJob), choosing: true}
 	window.OnClosed(cancel)
 	screen.OnChooseDirectory(d.chooseDirectory)
-	screen.OnStorage(d.storage)
 	screen.OnDownload(d.act)
 	screen.OnFullUpdate(d.fullUpdate)
 	screen.OnOpenDownload(d.openDirectory)
@@ -635,15 +634,10 @@ func (d *downloads) finish(game string, token uint64, err error, record download
 			log.Printf("download %s: %v", game, err)
 			job.state.Stage, job.state.Error = "failed", err.Error()
 		default:
-			var warning string
 			if record.CleanupWarning != nil {
 				log.Printf("cleanup %s: %v", game, record.CleanupWarning)
-				warning = "安装已完成，仍有残留下载包，可在设置「存储空间」清理"
-				if job.state.Updating {
-					warning = "更新已完成，仍有残留下载包，可在设置「存储空间」清理"
-				}
 			}
-			job.state = app.DownloadState{Stage: "completed", Version: record.Version, Directory: record.Directory, CleanupWarning: warning}
+			job.state = app.DownloadState{Stage: "completed", Version: record.Version, Directory: record.Directory}
 			job.installed = record
 			job.started = false
 			job.offer = downloadOffer{}

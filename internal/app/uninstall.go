@@ -71,14 +71,15 @@ func (a *App) beginUninstall(game string) {
 	a.uninstalls[game] = &uninstallPanel{confirm: confirm}
 }
 
+var uninstallNames = map[string]string{
+	"arknights":          "明日方舟（官服）",
+	"arknights-bilibili": "明日方舟（B 服）",
+	"endfield":           "明日方舟：终末地",
+}
+
 func (a *App) uninstallDetails(c *ui.Context, game string, panel *uninstallPanel) {
 	t := c.Theme()
-	var name string
-	for _, channel := range storageChannels {
-		if string(channel.game) == game {
-			name = channel.name
-		}
-	}
+	name := uninstallNames[game]
 	if panel.state == UninstallRunning {
 		ui.Text(c, "正在卸载 "+name+"…").FontSize(fontBodyLg).FontWeight(weightMedium)
 		return

@@ -9,7 +9,6 @@ import (
 // DownloadState is presentation data, published only on the UI thread.
 type DownloadState struct {
 	Stage, Version, Directory, File, Error string
-	CleanupWarning                         string
 	DoneBytes, TotalBytes, RequiredBytes   int64
 	BytesPerSecond                         float64
 	Updating                               bool
@@ -36,7 +35,6 @@ func (a *App) SetDownloadDirectory(path string, busy bool, err error) {
 				}
 			}
 		}
-		a.closeStorage()
 	}
 	a.downloadDirectory, a.directoryBusy, a.directoryError = path, busy, ""
 	if err != nil {

@@ -140,7 +140,6 @@ type App struct {
 	launchCardHandle ui.Handle
 	cardScrollUntil  time.Time
 	settingsScroll   ui.ScrollState
-	storage          storagePanel
 
 	// Navigation continuity animation metadata (never stores UI elements).
 	navInit        bool
@@ -259,7 +258,6 @@ func (a *App) navigate(destination page) {
 func (a *App) navigateInput(destination page, keyboard bool) {
 	if destination != a.page {
 		a.dismissUninstall(a.selectedGame())
-		a.closeStorage()
 		a.launchMenu.reset()
 		a.endfieldGraphicsOpen = false
 		a.accentPickerOpen = false
@@ -821,9 +819,6 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 						*mounted = true
 					}
 					if launchReady {
-						if warning := a.downloads[a.selectedGame()].CleanupWarning; warning != "" {
-							ui.Text(c.Key("cleanup-warning"), warning).FillWidth().FontSize(fontBody).TextColor(t.Warning)
-						}
 						a.launchDetails(c, secondaryOpacity)
 					} else {
 						a.downloadDetails(c)
@@ -1387,7 +1382,6 @@ func (a *App) settings(c *ui.Context) {
 	a.settingsGroup(c, "settings-group-general", "通用", func() {
 		a.accentSettings(c)
 		a.directorySettings(c)
-		a.storageSettings(c)
 	})
 	a.settingsModuleSeparator(c, "settings-sep-1")
 	a.settingsGroup(c, "settings-group-runtime", "运行环境", func() {
