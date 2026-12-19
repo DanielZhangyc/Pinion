@@ -204,6 +204,11 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 			}
 		}
 	}
+	if s.record.Receipt != nil && s.record.Receipt.Ownership != "" {
+		// The committed proof digest authenticates the exact set. An unrelated
+		// pre-existing file outside that set cannot invalidate it.
+		return nil
+	}
 	game := path.Join(base, "game")
 	if len(members) < 2 || !members[path.Join(game, storageExecutable(s.record.Game))] {
 		return ErrStorageChanged
@@ -237,6 +242,9 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 	if err != nil {
 		return err
 	}
+	if sumMD5(manifest) != s.record.ManifestMD5 {
+		return ErrStorageChanged
+	}
 	files, err := decodeManifest(manifest)
 	if err != nil {
 		return err
@@ -268,6 +276,9 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 	if _, ok := target[storageExecutable(s.record.Game)]; !ok {
 		return ErrStorageChanged
 	}
+	if zr == nil {
+		return nil
+	}
 	sidecars := 0
 	for _, f := range zr.File {
 		if f.Name != "game_files" && f.Name != "package_files" {
@@ -298,6 +309,16 @@ func (s *storageCandidate) checkLegacyPatch(ctx context.Context, root *os.Root, 
 			}
 			if err := s.verified.verify(ctx, root, base, file); err != nil {
 				return err
+			}
+		} else if deep && s.record.Receipt != nil && s.record.Receipt.Ownership != "" {
+			// Encrypted metadata cannot be decrypted offline without the ZIP
+			// password. Only the committed whole-proof digest may admit it.
+			info, digest, err := hashRegular(ctx, root, name, s.files[name].Size)
+			if err != nil {
+				return err
+			}
+			if singleRegular(info) {
+				s.verified[f.Name] = identifyVolume(info, digest)
 			}
 		}
 		sidecars++

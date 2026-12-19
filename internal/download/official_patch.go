@@ -575,7 +575,7 @@ func (m *Manager) installPatch(ctx context.Context, root *os.Root, p Plan, base 
 	return applyPatch(ctx, root, p, base, old, receipt, emit)
 }
 
-func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Record, receipt *volumeReceipt, emit func(string, string, int64, int64)) (Record, error) {
+func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Record, receipt *volumeReceipt, emit func(string, string, int64, int64)) (_ Record, result error) {
 	var empty Record
 	pp := p.patch
 	local := &localArchive{root: root, packs: p.Packs, base: patchCacheBase(base, pp)}
@@ -606,6 +606,8 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 	}
 	var done int64
 	emit(StageExtracting, "", 0, p.UnpackedBytes)
+	written := make(installedFiles, len(p.Files)+2)
+	defer written.saveInterrupted(root, base, &result)
 	for i, f := range p.Files {
 		dest := path.Join(base, "game", f.Path)
 		ok, err := candidateMatches(ctx, root, dest, f)
@@ -651,20 +653,21 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 		if err != nil {
 			return empty, fmt.Errorf("patch %s: %w", f.Path, err)
 		}
-		if err := verifyFile(ctx, root, tmp, f.Size, f.MD5); err != nil {
+		info, err := verifiedFile(ctx, root, tmp, f.Size, f.MD5)
+		if err != nil {
 			return empty, err
 		}
 		if err := regular(root, dest); err != nil {
 			return empty, err
 		}
-		if err := root.Rename(tmp, dest); err != nil {
+		if err := written.rename(root, info, tmp, dest); err != nil {
 			return empty, err
 		}
 		done += f.Size
 		emit(StageExtracting, f.Path, done, p.UnpackedBytes)
 	}
 	p.verified = make(installedFiles, len(p.Files)+2)
-	if err := writePatchSidecars(ctx, root, p, base, entries); err != nil {
+	if err := written.writePatchSidecars(ctx, root, p, base, entries); err != nil {
 		return empty, err
 	}
 	if err := local.Close(); err != nil {
@@ -676,10 +679,14 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
-	return commitRecord(root, p, base, receipt, true, emit)
+	return commitRecord(root, p, base, receipt, written, 0, emit)
 }
 
 func writePatchSidecars(ctx context.Context, root *os.Root, p Plan, base string, entries map[string]*zip.File) error {
+	return installedFiles(nil).writePatchSidecars(ctx, root, p, base, entries)
+}
+
+func (written installedFiles) writePatchSidecars(ctx context.Context, root *os.Root, p Plan, base string, entries map[string]*zip.File) error {
 	if int64(len(p.patch.manifest)) != p.ManifestBytes || sumMD5(p.patch.manifest) != p.ManifestMD5 {
 		return errors.New("target manifest identity changed")
 	}
@@ -707,7 +714,7 @@ func writePatchSidecars(ctx context.Context, root *os.Root, p Plan, base string,
 			return err
 		}
 		name := path.Join(base, artifact.name)
-		if err := atomicWrite(root, name, artifact.data); err != nil {
+		if err := written.atomicWrite(root, name, artifact.data); err != nil {
 			return err
 		}
 		if rel, ok := strings.CutPrefix(artifact.name, "game/"); ok {

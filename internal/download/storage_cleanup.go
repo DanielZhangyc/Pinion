@@ -34,6 +34,7 @@ type storageCandidate struct {
 	isolated  map[int]string
 	legacy    bool
 	verified  installedFiles
+	cutoff    int64
 }
 
 // Matches the root-level executable selected by launch.profile.
@@ -94,6 +95,7 @@ func storageEvidence(ctx context.Context, c *storageChannel) (*storageCandidate,
 		return nil, ErrStorageChanged
 	}
 	receipt := record.Receipt
+	s.cutoff = record.installationCutoff()
 	completed := record.CompletedAt
 	if receipt == nil {
 		// Reopen a legacy group after a partial cleanup without changing either
@@ -119,6 +121,8 @@ func storageEvidence(ctx context.Context, c *storageChannel) (*storageCandidate,
 				return nil, ErrStorageChanged
 			}
 			completed = saved.CompletedAt
+			s.cutoff = min(s.cutoff, saved.installationCutoff())
+			saved.InstalledNS = record.InstalledNS
 			saved.CompletedAt = record.CompletedAt
 			if receipt == nil || saved != record {
 				return nil, ErrStorageChanged
@@ -417,9 +421,16 @@ func (s *storageCandidate) clean(ctx context.Context, c *storageChannel, result 
 	}
 	if current.legacy || proofErr != nil {
 		if len(current.volumes) != len(current.receipt.Volumes) || len(current.isolated) != 0 {
-			return ErrStorageChanged
-		}
-		if err := current.checkLegacyArchive(ctx, root, true); err != nil {
+			if current.legacy || current.receipt.Differential == "" {
+				return ErrStorageChanged
+			}
+			// The independent, digest-bound target manifest survives a
+			// partially removed patch. Never infer sidecars from their names.
+			current.verified = make(installedFiles)
+			if err := current.checkLegacyPatch(ctx, root, nil, true); err != nil {
+				return err
+			}
+		} else if err := current.checkLegacyArchive(ctx, root, true); err != nil {
 			return err
 		}
 	}

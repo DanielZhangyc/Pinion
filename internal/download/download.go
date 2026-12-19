@@ -88,10 +88,12 @@ type Progress struct {
 }
 
 type Record struct {
-	Game        GameID         `json:"game"`
-	Version     string         `json:"version"`
-	Directory   string         `json:"directory"`
-	CompletedAt time.Time      `json:"completed_at"`
+	Game        GameID    `json:"game"`
+	Version     string    `json:"version"`
+	Directory   string    `json:"directory"`
+	CompletedAt time.Time `json:"completed_at"`
+	// Re-activation refreshes CompletedAt, never the original ownership cutoff.
+	InstalledNS int64          `json:"installed_ns,omitempty"`
 	ManifestMD5 string         `json:"manifest_md5"`
 	Receipt     *volumeReceipt `json:"volume_receipt,omitempty"`
 	// CleanupWarning is transient. Both completion records are committed even
@@ -558,7 +560,7 @@ func loadRecord(gr *os.Root, game GameID) (Record, error) {
 
 // Install blocks until a fully checked installation completes. Cancellation or
 // errors retain downloaded bytes; call Resolve and Install again to resume.
-func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress)) (Record, error) {
+func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress)) (_ Record, result error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var record Record
@@ -653,7 +655,7 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 		}
 		// Retain the original source on a pointer retry, even if a different
 		// plan is now available. Reusing a version never authorizes deletion.
-		record, err = commitRecord(gr, plan, base, completed.Receipt, false, emit)
+		record, err = commitRecord(gr, plan, base, completed.Receipt, nil, completed.installationCutoff(), emit)
 		record.CleanupWarning = errors.Join(record.CleanupWarning, proofErr)
 		return record, err
 	}
@@ -709,6 +711,8 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 		return record, errors.New("ZIP expanded size changed")
 	}
 	plan.verified = make(installedFiles, len(plan.Files))
+	written := make(installedFiles, len(plan.Files))
+	defer written.saveInterrupted(gr, base, &result)
 	if err := plan.includeArchiveExtras(ctx, zr); err != nil {
 		return record, err
 	}
@@ -738,7 +742,7 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 			return record, err
 		}
 		tmp := path.Join(base, "staging", fmt.Sprintf("%d.tmp", i))
-		if err := extractOne(ctx, gr, f, dest, tmp, func(n int64) { emit(StageExtracting, name, extracted+n, unpacked) }); err != nil {
+		if err := written.extractOne(ctx, gr, f, dest, tmp, func(n int64) { emit(StageExtracting, name, extracted+n, unpacked) }); err != nil {
 			return record, err
 		}
 		extracted += int64(f.UncompressedSize64)
@@ -752,15 +756,20 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 	if err := ctx.Err(); err != nil {
 		return record, err
 	}
-	return commitRecord(gr, plan, base, receipt, true, emit)
+	return commitRecord(gr, plan, base, receipt, written, 0, emit)
 }
 
 func recordBase(record Record) string {
 	return path.Join("versions", filepath.Base(filepath.Dir(record.Directory)))
 }
 
-func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt, cleanup bool, emit func(string, string, int64, int64)) (Record, error) {
+func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt, written installedFiles, installedNS int64, emit func(string, string, int64, int64)) (Record, error) {
 	record := Record{Game: plan.Game, Version: plan.Version, Directory: filepath.Join(root.Name(), base, "game"), CompletedAt: time.Now().UTC(), ManifestMD5: plan.ManifestMD5, Receipt: receipt}
+	record.InstalledNS = installedNS
+	var resumeErr error
+	if written != nil {
+		resumeErr = receipt.excludeUnwritten(root, base, written, plan.verified)
+	}
 	// Commit the expected digest first. The proof itself is published only
 	// after switching the root, never for a pending version alone.
 	var proof []byte
@@ -768,9 +777,10 @@ func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt,
 	if plan.verified != nil {
 		proof, proofErr = encodeOwnership(root, record, plan.verified)
 	}
-	if cleanup && proofErr == nil {
+	if written != nil && proofErr == nil {
 		receipt.Ownership = ownershipDigest(proof)
 	}
+	proofErr = errors.Join(proofErr, resumeErr)
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return record, err
@@ -786,7 +796,7 @@ func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt,
 	}
 	if proofErr != nil {
 		record.CleanupWarning = proofErr
-	} else if cleanup {
+	} else if written != nil {
 		record.CleanupWarning = receipt.removeVerified(root, base)
 	}
 	emit(StageCompleted, "", plan.DownloadBytes, plan.DownloadBytes)
@@ -1016,6 +1026,10 @@ func walkDirs(root *os.Root, name string, create bool) error {
 }
 
 func atomicWrite(root *os.Root, name string, b []byte) error {
+	return installedFiles(nil).atomicWrite(root, name, b)
+}
+
+func (written installedFiles) atomicWrite(root *os.Root, name string, b []byte) error {
 	if err := regular(root, name); err != nil {
 		return err
 	}
@@ -1034,10 +1048,7 @@ func atomicWrite(root *os.Root, name string, b []byte) error {
 		f.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return root.Rename(name+".tmp", name)
+	return written.publish(root, f, name+".tmp", name)
 }
 
 func verifyFile(ctx context.Context, root *os.Root, name string, size int64, want string) error {
@@ -1223,6 +1234,10 @@ func (m *Manager) fetchVolume(ctx context.Context, root *os.Root, p Pack, name s
 }
 
 func extractOne(ctx context.Context, root *os.Root, zf *zip.File, dest, temporary string, report func(int64)) error {
+	return installedFiles(nil).extractOne(ctx, root, zf, dest, temporary, report)
+}
+
+func (written installedFiles) extractOne(ctx context.Context, root *os.Root, zf *zip.File, dest, temporary string, report func(int64)) error {
 	if err := regular(root, dest); err != nil {
 		return err
 	}
@@ -1234,23 +1249,19 @@ func extractOne(ctx context.Context, root *os.Root, zf *zip.File, dest, temporar
 		return err
 	}
 	defer in.Close()
-	out, err := root.OpenFile(temporary, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	out, err := root.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
 	}
 	writer := &progressWriter{w: out, report: report}
 	_, copyErr := io.Copy(writer, &contextReader{ctx: ctx, r: in})
-	closeErr := out.Close()
 	if copyErr != nil {
-		return copyErr
-	}
-	if closeErr != nil {
-		return closeErr
+		return errors.Join(copyErr, out.Close())
 	}
 	if uint64(writer.done) != zf.UncompressedSize64 {
-		return errors.New("extracted file size mismatch")
+		return errors.Join(errors.New("extracted file size mismatch"), out.Close())
 	}
-	return root.Rename(temporary, dest)
+	return written.publish(root, out, temporary, dest)
 }
 
 type remoteArchive struct {
