@@ -767,8 +767,28 @@ func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt,
 	record := Record{Game: plan.Game, Version: plan.Version, Directory: filepath.Join(root.Name(), base, "game"), CompletedAt: time.Now().UTC(), ManifestMD5: plan.ManifestMD5, Receipt: receipt}
 	record.InstalledNS = installedNS
 	var resumeErr error
+	var patchExe string
+	var program verifiedVolume
 	if written != nil {
-		resumeErr = receipt.excludeUnwritten(root, base, written, plan.verified)
+		if receipt.Differential != "" {
+			for _, f := range plan.Files {
+				if strings.EqualFold(f.Path, storageExecutable(plan.Game)) {
+					patchExe = f.Path
+					break
+				}
+			}
+		}
+		resumeErr = receipt.excludeUnwritten(root, base, written, plan.verified, patchExe)
+		if errors.Is(resumeErr, ErrStorageChanged) {
+			return record, resumeErr
+		}
+		if patchExe != "" {
+			program = plan.verified[patchExe]
+			program.MD5 = ""
+			if stamp, ok := written[path.Join(base, "game", patchExe)]; ok && stamp != program {
+				return record, ErrStorageChanged
+			}
+		}
 	}
 	// Commit the expected digest first. The proof itself is published only
 	// after switching the root, never for a pending version alone.
@@ -785,11 +805,18 @@ func commitRecord(root *os.Root, plan Plan, base string, receipt *volumeReceipt,
 	if err != nil {
 		return record, err
 	}
-	if err := atomicWrite(root, path.Join(base, "completed.json"), data); err != nil {
-		return record, err
-	}
-	if err := atomicWrite(root, "completed.json", data); err != nil {
-		return record, err
+	for _, name := range []string{path.Join(base, "completed.json"), "completed.json"} {
+		// An executable replaced after verification cannot be activated
+		// simply by excluding it from the installation proof.
+		if patchExe != "" {
+			same, err := sameMember(root, base, storageExecutable(plan.Game), program)
+			if err != nil || !same {
+				return record, errors.Join(ErrStorageChanged, err)
+			}
+		}
+		if err := atomicWrite(root, name, data); err != nil {
+			return record, err
+		}
 	}
 	if proofErr == nil && proof != nil {
 		proofErr = publishOwnership(root, record, proof, receipt.Ownership)

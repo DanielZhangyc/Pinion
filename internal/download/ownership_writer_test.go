@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -31,11 +32,16 @@ type swapPatchOutput struct {
 
 func (c *swapPatchOutput) Err() error {
 	if !c.swapped && c.err == nil {
-		if _, err := c.root.Lstat(c.name); err == nil {
-			c.err = c.root.Rename("incoming", c.name)
-			c.swapped = c.err == nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			c.err = err
+		dir := path.Dir(c.name)
+		var entries []os.DirEntry
+		entries, c.err = readStorageDir(c.root, dir)
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), "-"+path.Base(c.name)) {
+				c.name = path.Join(dir, entry.Name())
+				c.err = c.root.Rename("incoming", c.name)
+				c.swapped = c.err == nil
+				break
+			}
 		}
 	}
 	return c.Context.Err()
@@ -119,7 +125,7 @@ func writerPatch(t *testing.T, root *os.Root, old Record) (Plan, string) {
 }
 
 func TestOwnershipPatchWriters(t *testing.T) {
-	for i, kind := range []string{"replace", "copy", "synthesize", "normal"} {
+	for i, kind := range []string{"replace", "copy", "synthesize", "normal", "published", "verified"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Setenv(paths.DataRootEnvironment, t.TempDir())
 			m := storageManager(t)
@@ -139,13 +145,26 @@ func TestOwnershipPatchWriters(t *testing.T) {
 			}
 			ctx := t.Context()
 			swap := &swapPatchOutput{Context: ctx, root: root, name: path.Join(base, "patch-staging", fmt.Sprintf("%d.tmp", i))}
-			if kind != "normal" {
+			late := kind == "published" || kind == "verified"
+			if late {
+				i = 0
+				swap.name = path.Join(base, "game", p.Files[0].Path)
+				requireOK(t, root.WriteFile("incoming", []byte("endfield 2.0"), 0600))
+			} else if kind != "normal" {
 				data := []string{"endfield 2.0", "settings", "settings!"}[i]
 				requireOK(t, root.WriteFile("incoming", []byte(data), 0600))
 				requireOK(t, verifyFile(ctx, root, "incoming", p.Files[i].Size, p.Files[i].MD5))
 				ctx = swap
 			}
-			r, err := applyPatch(ctx, root, p, base, old, receipt, func(string, string, int64, int64) {})
+			r, err := applyPatch(ctx, root, p, base, old, receipt, func(stage, file string, done, total int64) {
+				if kind == "published" && stage == StageExtracting && file == p.Files[0].Path || kind == "verified" && stage == StageVerifying && done == total {
+					requireOK(t, root.Rename("incoming", swap.name))
+					swap.swapped = true
+				}
+				if late && stage == StageCompleted {
+					t.Error("activated replaced executable")
+				}
+			})
 			requireOK(t, swap.err)
 			if kind == "normal" {
 				requireOK(t, err)
@@ -179,13 +198,108 @@ func TestOwnershipPatchWriters(t *testing.T) {
 			if current.ManifestMD5 != old.ManifestMD5 {
 				t.Fatal("replaced active version")
 			}
+			foreign, err := root.Lstat(swap.name)
+			requireOK(t, err)
+			requireOK(t, lock.Close())
+			next := New(m.root)
+			reopened := installationRoot(t, next, Endfield)
+			retryLock, err := reopened.Open(".lock")
+			requireOK(t, err)
+			defer retryLock.Close()
+			requireOK(t, syscall.Flock(int(retryLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+			emit := func(string, string, int64, int64) {}
+			legacy := path.Join(base, "patch-staging/0.tmp")
+			if kind == "replace" {
+				requireOK(t, reopened.WriteFile(legacy, []byte("previous"), 0600))
+				requireOK(t, reopened.WriteFile(legacy+".diff", []byte("unrelated"), 0600))
+				// Exercise preflight offline. A non-regular pack blocks the
+				// space check and an already canceled context disallows HTTP.
+				first := packName(cache, 0)
+				requireOK(t, reopened.Rename(first, "saved-pack"))
+				requireOK(t, reopened.Mkdir(first, 0700))
+				offline, cancel := context.WithCancel(t.Context())
+				cancel()
+				_, err = next.installPatch(offline, reopened, p, base, current, emit)
+				if err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+					t.Fatal(err)
+				}
+				requireOK(t, reopened.Remove(first))
+				requireOK(t, reopened.Rename("saved-pack", first))
+				if now, err := reopened.Lstat(swap.name); err != nil || !os.SameFile(now, foreign) {
+					t.Fatalf("preflight removed foreign output: %v", err)
+				}
+				requireBytes(t, reopened, legacy, "previous")
+				requireBytes(t, reopened, legacy+".diff", "unrelated")
+			}
+			receipt = &volumeReceipt{Differential: p.patch.identity, Volumes: make([]verifiedVolume, len(p.Packs))}
+			for j, pack := range p.Packs {
+				requireOK(t, next.fetchVolume(t.Context(), reopened, pack, packName(cache, j), &receipt.Volumes[j], nil))
+			}
+			retried, err := applyPatch(t.Context(), reopened, p, base, current, receipt, emit)
+			if now, err := reopened.Lstat(swap.name); err != nil || !os.SameFile(now, foreign) {
+				t.Fatalf("retry removed foreign output: %v", err)
+			}
+			requireOK(t, verifyFile(t.Context(), reopened, swap.name, p.Files[i].Size, p.Files[i].MD5))
+			if late {
+				if !errors.Is(err, ErrStorageChanged) {
+					t.Fatalf("retry accepted replaced program: %v", err)
+				}
+				requireGone(t, reopened, path.Join(base, "completed.json"))
+				active, err := next.LoadRecord(Endfield)
+				requireOK(t, err)
+				if active.ManifestMD5 != old.ManifestMD5 {
+					t.Fatal("retry replaced active version")
+				}
+				for j, pack := range p.Packs {
+					requireOK(t, verifyFile(t.Context(), reopened, packName(cache, j), pack.Size, pack.MD5))
+				}
+				return
+			}
+			requireOK(t, err)
+			requireOK(t, retried.CleanupWarning)
+			if kind == "replace" {
+				requireBytes(t, reopened, legacy, "previous")
+				requireBytes(t, reopened, legacy+".diff", "unrelated")
+			}
+			requireProof(t, reopened, base, "Endfield.exe", "config.ini", "asset.bin")
+			for j := range p.Packs {
+				requireGone(t, reopened, packName(cache, j))
+			}
 		})
 	}
 }
 
+func TestOwnershipVerifiedRename(t *testing.T) {
+	root := installationRoot(t, storageManager(t), Endfield)
+	requireOK(t, makeDirs(root, "patch-staging"))
+	requireOK(t, makeDirs(root, "game"))
+	const tmp = "patch-staging/0.tmp"
+	const dest = "game/Endfield.exe"
+	data := []byte("endfield 2.0")
+	requireOK(t, root.WriteFile("source", data, 0600))
+	f := File{Path: "Endfield.exe", Size: int64(len(data)), MD5: sumMD5(data)}
+	var produced verifiedVolume
+	requireOK(t, copyPatchBase(t.Context(), root, "source", tmp, f, &produced))
+	info, err := verifiedFile(t.Context(), root, tmp, f.Size, f.MD5)
+	requireOK(t, err)
+	if identifyVolume(info, "") != produced {
+		t.Fatal("initial output mismatch")
+	}
+	requireOK(t, root.WriteFile("incoming", data, 0600))
+	requireOK(t, root.Rename("incoming", tmp))
+	written := make(installedFiles)
+	if err := written.rename(root, info, tmp, dest); !errors.Is(err, ErrStorageChanged) {
+		t.Fatalf("switch after verification accepted: %v", err)
+	}
+	requireGone(t, root, dest)
+	requireBytes(t, root, tmp, string(data))
+}
+
 func TestOwnershipSpelling(t *testing.T) {
-	for _, kind := range []string{"initial", "pause", "root-retry", "proof-retry", "different-inode", "replaced-retry", "legacy"} {
+	for _, kind := range []string{"initial", "pause", "root-retry", "proof-retry", "different-inode", "replaced-retry", "legacy",
+		"reverse-initial", "reverse-pause", "reverse-root-retry", "reverse-proof-retry", "reverse-different-inode", "reverse-replaced-retry", "reverse-legacy"} {
 		t.Run(kind, func(t *testing.T) {
+			kind, reverse := strings.CutPrefix(kind, "reverse-")
 			m := storageManager(t)
 			root := installationRoot(t, m, Arknights)
 			p, base := localPlan(t, root, Arknights, "1.0")
@@ -197,12 +311,27 @@ func TestOwnershipSpelling(t *testing.T) {
 				requireOK(t, err)
 				archive = append(archive, data...)
 			}
-			archive = bytes.ReplaceAll(archive, []byte(exe), []byte(lower))
+			zipName, manifestName := lower, exe
+			if reverse {
+				zipName, manifestName = exe, lower
+				p.Files[0].Path = lower
+				a, err := json.Marshal(p.Files[0])
+				requireOK(t, err)
+				b, err := json.Marshal(p.Files[1])
+				requireOK(t, err)
+				manifest := bytes.Join([][]byte{a, b}, []byte{'\n'})
+				p.ManifestMD5, p.ManifestBytes = sumMD5(manifest), int64(len(manifest))
+				qualified, err := prepareVersion(root, p)
+				requireOK(t, err)
+				requireOK(t, root.Rename(path.Join(base, "cache"), path.Join(qualified, "cache")))
+				base = qualified
+			}
+			archive = bytes.ReplaceAll(archive, []byte(exe), []byte(zipName))
 			zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
 			requireOK(t, err)
 			p.archiveFiles, p.UnpackedBytes, err = inspectPatchArchive(zr)
 			requireOK(t, err)
-			if p.archiveFiles[0].name != lower || p.Files[0].Path != exe {
+			if p.archiveFiles[0].name != zipName || p.Files[0].Path != manifestName {
 				t.Fatal("missing spelling difference")
 			}
 			for i, pack := range p.Packs {
@@ -221,7 +350,7 @@ func TestOwnershipSpelling(t *testing.T) {
 			game := path.Join(base, "game")
 			if sensitive {
 				requireOK(t, makeDirs(root, game))
-				requireOK(t, root.WriteFile(path.Join(game, exe), []byte("arknights 1.0"), 0600))
+				requireOK(t, root.WriteFile(path.Join(game, manifestName), []byte("arknights 1.0"), 0600))
 			}
 			proof := path.Join(base, proofName)
 			replaced := kind == "different-inode" || kind == "replaced-retry"
@@ -248,8 +377,8 @@ func TestOwnershipSpelling(t *testing.T) {
 					cancel()
 				}
 				if replaced {
-					requireOK(t, root.Rename(path.Join(game, exe), "original"))
-					requireOK(t, root.WriteFile(path.Join(game, exe), []byte("arknights 1.0"), 0600))
+					requireOK(t, root.Rename(path.Join(game, manifestName), "original"))
+					requireOK(t, root.WriteFile(path.Join(game, manifestName), []byte("arknights 1.0"), 0600))
 				}
 			})
 			if kind == "pause" || kind == "root-retry" {
@@ -292,16 +421,24 @@ func TestOwnershipSpelling(t *testing.T) {
 			files, err := loadOwnership(reopened, r)
 			requireOK(t, err)
 			if sensitive || replaced {
-				if _, ok := files[exe]; ok {
+				if _, ok := files[manifestName]; ok {
 					t.Fatal("claimed a distinct file")
 				}
-				if !sensitive && files[lower].Inode != 0 {
+				if !sensitive && (files[lower].Inode != 0 || files[exe].Inode != 0) {
 					t.Fatal("claimed a replacement by alias")
 				}
-				requireBytes(t, root, path.Join(game, exe), "arknights 1.0")
+				requireBytes(t, root, path.Join(game, manifestName), "arknights 1.0")
+				if sensitive && reverse {
+					requireProof(t, reopened, base, exe)
+				}
 				return
 			}
 			requireProof(t, reopened, base, exe, "config.ini")
+			if kind != "root-retry" {
+				for i := range p.Packs {
+					requireGone(t, reopened, packName(base, i))
+				}
+			}
 			if len(files) != 2 {
 				t.Fatalf("duplicate spelling: %v", files)
 			}

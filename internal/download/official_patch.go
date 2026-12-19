@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -506,18 +507,6 @@ func (m *Manager) installPatch(ctx context.Context, root *os.Root, p Plan, base 
 			return empty, err
 		}
 	}
-	// Remove only the known unfinished outputs before free-space accounting.
-	for i := range p.Files {
-		tmp := path.Join(base, "patch-staging", fmt.Sprintf("%d.tmp", i))
-		for _, name := range []string{tmp, tmp + ".diff"} {
-			if err := regular(root, name); err != nil {
-				return empty, err
-			}
-			if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return empty, err
-			}
-		}
-	}
 	required := p.RequiredBytes
 	for _, f := range p.Files {
 		ok, err := candidateMatches(ctx, root, path.Join(base, "game", f.Path), f)
@@ -606,8 +595,21 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 	}
 	var done int64
 	emit(StageExtracting, "", 0, p.UnpackedBytes)
+	if err := checkDirs(root, path.Join(base, "patch-staging")); err != nil {
+		return empty, err
+	}
 	written := make(installedFiles, len(p.Files)+2)
 	defer written.saveInterrupted(root, base, &result)
+	// Retries never reclaim a previous attempt's staging names. A foreign
+	// replacement may still occupy one of them after an identity conflict.
+	attempt := rand.Text()
+	var tmp string
+	var produced verifiedVolume
+	defer func() {
+		if tmp != "" {
+			result = errors.Join(result, discardPatchOutput(root, tmp, produced))
+		}
+	}()
 	for i, f := range p.Files {
 		dest := path.Join(base, "game", f.Path)
 		ok, err := candidateMatches(ctx, root, dest, f)
@@ -622,34 +624,24 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 		if err := makeDirs(root, path.Dir(dest)); err != nil {
 			return empty, err
 		}
-		tmp := path.Join(base, "patch-staging", fmt.Sprintf("%d.tmp", i))
+		tmp = path.Join(base, "patch-staging", fmt.Sprintf("%s-%d.tmp", attempt, i))
+		produced = verifiedVolume{}
 		diff := tmp + ".diff"
-		for _, name := range []string{tmp, diff} {
-			if err := regular(root, name); err != nil {
-				return empty, err
-			}
-			if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return empty, err
-			}
-		}
 		r, changed := pp.recipes[f.Path]
-		var produced verifiedVolume
 		if !changed {
 			err = copyPatchBase(ctx, root, path.Join(recordBase(old), "game", f.Path), tmp, f, &produced)
 		} else if r.source == "" {
 			err = extractPatchOne(ctx, root, entries[r.archive], pp.password, tmp, &produced)
 		} else {
 			source := path.Join(recordBase(old), "game", r.source)
+			var diffStamp verifiedVolume
 			if err = verifyFile(ctx, root, source, r.baseSize, r.baseMD5); err == nil {
-				err = extractPatchOne(ctx, root, entries[r.archive], pp.password, diff)
+				err = extractPatchOne(ctx, root, entries[r.archive], pp.password, diff, &diffStamp)
 			}
 			if err == nil {
 				err = applyHDiff(ctx, filepath.Join(root.Name(), source), filepath.Join(root.Name(), diff), filepath.Join(root.Name(), tmp), f.Size, &produced)
 			}
-			removeErr := root.Remove(diff)
-			if !errors.Is(removeErr, os.ErrNotExist) {
-				err = errors.Join(err, removeErr)
-			}
+			err = errors.Join(err, discardPatchOutput(root, diff, diffStamp))
 		}
 		if err != nil {
 			return empty, fmt.Errorf("patch %s: %w", f.Path, err)
@@ -667,6 +659,7 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 		if err := written.rename(root, info, tmp, dest); err != nil {
 			return empty, err
 		}
+		tmp = ""
 		done += f.Size
 		emit(StageExtracting, f.Path, done, p.UnpackedBytes)
 	}
@@ -684,6 +677,26 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 		return empty, err
 	}
 	return commitRecord(root, p, base, receipt, written, 0, emit)
+}
+
+func discardPatchOutput(root *os.Root, name string, produced verifiedVolume) error {
+	if produced.Inode == 0 {
+		return nil
+	}
+	dir, err := root.OpenRoot(path.Dir(name))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	name = path.Base(name)
+	info, err := dir.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !singleRegular(info) || identifyVolume(info, "") != produced {
+		return ErrStorageChanged
+	}
+	return removeCheckedVolume(dir, name, info)
 }
 
 func writePatchSidecars(ctx context.Context, root *os.Root, p Plan, base string, entries map[string]*zip.File) error {

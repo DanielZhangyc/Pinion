@@ -49,6 +49,13 @@ func (written installedFiles) publish(root *os.Root, f *os.File, tmp, dest strin
 }
 
 func (written installedFiles) rename(root *os.Root, src os.FileInfo, tmp, dest string) error {
+	current, err := root.Lstat(tmp)
+	if err != nil {
+		return err
+	}
+	if !singleRegular(current) || identifyVolume(current, "") != identifyVolume(src, "") {
+		return ErrStorageChanged
+	}
 	if err := root.Rename(tmp, dest); err != nil {
 		return err
 	}
@@ -57,9 +64,10 @@ func (written installedFiles) rename(root *os.Root, src os.FileInfo, tmp, dest s
 	if err != nil {
 		return err
 	}
-	if singleRegular(info) && os.SameFile(src, info) {
-		written[dest] = identifyVolume(info, "")
+	if !singleRegular(info) || !os.SameFile(src, info) {
+		return ErrStorageChanged
 	}
+	written[dest] = identifyVolume(info, "")
 	return nil
 }
 
@@ -82,11 +90,12 @@ func (written installedFiles) saveInterrupted(root *os.Root, base string, result
 
 // Checkpoints can corroborate an already verified member, never supply a
 // path to open. A copied or changed file must not inherit its old stamp.
-func (written installedFiles) resume(root *os.Root, base string, verified installedFiles, aliases map[string]string) error {
+func (written installedFiles) resume(root *os.Root, base string, verified installedFiles, aliases map[string]string, patchExe string) error {
 	entries, err := readStorageDir(root, base)
 	if err != nil {
 		return err
 	}
+	var previousProgram bool
 	for _, entry := range entries {
 		digest, ok := strings.CutPrefix(entry.Name(), interruptedPrefix)
 		if !ok || len(digest) != 2*sha256.Size {
@@ -120,13 +129,20 @@ func (written installedFiles) resume(root *os.Root, base string, verified instal
 			v.MD5 = ""
 			if ok && known && v == stamp {
 				written[path.Join(base, "game", rel)] = stamp
+			} else if ok && patchExe != "" && rel == patchExe {
+				previousProgram = true
 			}
 		}
+	}
+	// A failed patch may already have published its program. On retry a
+	// replacement must not pass as a preexisting, unowned manifest match.
+	if previousProgram && written[path.Join(base, "game", patchExe)].Inode == 0 {
+		return ErrStorageChanged
 	}
 	return nil
 }
 
-func (r *volumeReceipt) excludeUnwritten(root *os.Root, base string, written, verified installedFiles) error {
+func (r *volumeReceipt) excludeUnwritten(root *os.Root, base string, written, verified installedFiles, patchExe string) error {
 	for name, rel := range r.Aliases {
 		if original, ok := written[path.Join(base, "game", name)]; ok {
 			written[path.Join(base, "game", rel)] = original
@@ -135,7 +151,7 @@ func (r *volumeReceipt) excludeUnwritten(root *os.Root, base string, written, ve
 	var err error
 	for rel := range verified {
 		if _, ok := written[path.Join(base, "game", rel)]; !ok {
-			err = written.resume(root, base, verified, r.Aliases)
+			err = written.resume(root, base, verified, r.Aliases, patchExe)
 			break
 		}
 	}
@@ -143,6 +159,13 @@ func (r *volumeReceipt) excludeUnwritten(root *os.Root, base string, written, ve
 		v.MD5 = ""
 		if written[path.Join(base, "game", rel)] != v {
 			r.Excluded = append(r.Excluded, rel)
+		}
+	}
+	// An unowned member stays excluded under both verified spellings,
+	// including when rebuilding the proof from the archive alone.
+	for name, rel := range r.Aliases {
+		if slices.Contains(r.Excluded, rel) {
+			r.Excluded = append(r.Excluded, name)
 		}
 	}
 	slices.Sort(r.Excluded)
@@ -337,6 +360,26 @@ func encodeOwnership(root *os.Root, r Record, files installedFiles) ([]byte, err
 		}
 		for _, rel := range r.Receipt.Excluded {
 			delete(p.Files, rel)
+		}
+	}
+	// The launcher always opens the channel's canonical executable name.
+	// A differently spelled manifest key must identify that exact file.
+	exe := storageExecutable(r.Game)
+	if _, ok := p.Files[exe]; !ok && (r.Receipt == nil || !slices.Contains(r.Receipt.Excluded, exe)) {
+		for rel, v := range p.Files {
+			if !strings.EqualFold(rel, exe) {
+				continue
+			}
+			same, err := sameMember(root, recordBase(r), exe, v)
+			if err != nil {
+				return nil, err
+			}
+			if !same {
+				return nil, ErrStorageChanged
+			}
+			delete(p.Files, rel)
+			p.Files[exe] = v
+			break
 		}
 	}
 	if err := p.validate(r); err != nil {
