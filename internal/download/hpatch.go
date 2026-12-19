@@ -21,7 +21,7 @@ var hpatchHelper []byte
 // applyHDiff creates out exclusively; the caller owns its staging directory and
 // must discard partial output on error, including cancellation. The manifest MD5
 // must still be checked by the caller before publishing the new version.
-func applyHDiff(ctx context.Context, old, diff, out string, expectedSize int64) error {
+func applyHDiff(ctx context.Context, old, diff, out string, expectedSize int64, produced ...*verifiedVolume) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -43,6 +43,13 @@ func applyHDiff(ctx context.Context, old, diff, out string, expectedSize int64) 
 	}
 	if err != nil {
 		return fmt.Errorf("HDiff 合成失败：%w：%s", err, strings.TrimSpace(string(output)))
+	}
+	if len(produced) != 0 {
+		stamp := verifiedVolume{Size: expectedSize}
+		if _, err := fmt.Sscanf(string(output), "%d %d %d", &stamp.Device, &stamp.Inode, &stamp.Changed); err != nil {
+			return fmt.Errorf("HDiff output identity: %w", err)
+		}
+		*produced[0] = stamp
 	}
 	return nil
 }

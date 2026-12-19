@@ -91,8 +91,8 @@ func (s *storageCandidate) discoverLegacy(ctx context.Context, root *os.Root) er
 			return err
 		}
 		st := identifyVolume(info, "")
-		if !singleRegular(info) || info.Size() <= 0 || info.Size() > 2<<30 || info.ModTime().After(s.record.CompletedAt) ||
-			info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > s.record.CompletedAt.UnixNano() {
+		if !singleRegular(info) || info.Size() <= 0 || info.Size() > 2<<30 || info.ModTime().UnixNano() > s.cutoff ||
+			info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > s.cutoff {
 			return ErrStorageChanged
 		}
 		s.receipt.Volumes[i] = st
@@ -147,7 +147,7 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 	if _, err := inspectArchive(zr); err != nil {
 		return err
 	}
-	members := make(map[string]bool, len(zr.File))
+	members := make(map[string]string, len(zr.File))
 	// Bound preview I/O even for very large installations. Confirmation
 	// checks every entry, including files too large for this budget.
 	budget := metadataLimit
@@ -172,7 +172,7 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 		if s.files[dest].Size != int64(f.UncompressedSize64) {
 			return ErrStorageChanged
 		}
-		members[dest] = true
+		members[strings.ToLower(dest)] = dest
 		if deep {
 			file, err := archiveIdentity(ctx, f, name)
 			if err != nil {
@@ -210,8 +210,24 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 		return nil
 	}
 	game := path.Join(base, "game")
-	if len(members) < 2 || !members[path.Join(game, storageExecutable(s.record.Game))] {
+	exe := storageExecutable(s.record.Game)
+	entry := members[strings.ToLower(path.Join(game, exe))]
+	if len(members) < 2 || entry == "" {
 		return ErrStorageChanged
+	}
+	if entry != path.Join(game, exe) {
+		same, err := sameMember(root, base, exe, s.files[entry])
+		if err != nil {
+			return err
+		}
+		if !same {
+			return ErrStorageChanged
+		}
+		if deep {
+			name := path.Base(entry)
+			s.verified[exe] = s.verified[name]
+			delete(s.verified, name)
+		}
 	}
 	// A backup of a subset can match every archived CRC. Require the reverse
 	// association too, excluding files created by the game after completion.
@@ -222,14 +238,18 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !d.Type().IsRegular() || members[name] {
+		member := members[strings.ToLower(name)]
+		if !d.Type().IsRegular() || member == name {
 			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		if info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() <= s.record.CompletedAt.UnixNano() {
+		if member != "" && singleRegular(info) && identifyVolume(info, "") == s.files[member] {
+			return nil
+		}
+		if info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() <= s.cutoff {
 			return ErrStorageChanged
 		}
 		return nil

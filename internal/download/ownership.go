@@ -82,7 +82,7 @@ func (written installedFiles) saveInterrupted(root *os.Root, base string, result
 
 // Checkpoints can corroborate an already verified member, never supply a
 // path to open. A copied or changed file must not inherit its old stamp.
-func (written installedFiles) resume(root *os.Root, base string, verified installedFiles) error {
+func (written installedFiles) resume(root *os.Root, base string, verified installedFiles, aliases map[string]string) error {
 	entries, err := readStorageDir(root, base)
 	if err != nil {
 		return err
@@ -113,10 +113,13 @@ func (written installedFiles) resume(root *os.Root, base string, verified instal
 		}
 		for dest, stamp := range previous {
 			rel, ok := strings.CutPrefix(dest, base+"/game/")
+			if alias, found := aliases[rel]; found {
+				rel = alias
+			}
 			v, known := verified[rel]
 			v.MD5 = ""
 			if ok && known && v == stamp {
-				written[dest] = stamp
+				written[path.Join(base, "game", rel)] = stamp
 			}
 		}
 	}
@@ -124,10 +127,15 @@ func (written installedFiles) resume(root *os.Root, base string, verified instal
 }
 
 func (r *volumeReceipt) excludeUnwritten(root *os.Root, base string, written, verified installedFiles) error {
+	for name, rel := range r.Aliases {
+		if original, ok := written[path.Join(base, "game", name)]; ok {
+			written[path.Join(base, "game", rel)] = original
+		}
+	}
 	var err error
 	for rel := range verified {
 		if _, ok := written[path.Join(base, "game", rel)]; !ok {
-			err = written.resume(root, base, verified)
+			err = written.resume(root, base, verified, r.Aliases)
 			break
 		}
 	}
@@ -153,20 +161,51 @@ func (files installedFiles) verify(ctx context.Context, root *os.Root, base stri
 	return nil
 }
 
-// The publisher's external manifest need not list every ZIP member.
-func (p *Plan) includeArchiveExtras(ctx context.Context, zr *zip.Reader) error {
+func sameMember(root *os.Root, base, rel string, stamp verifiedVolume) (bool, error) {
+	full := path.Join(base, "game", rel)
+	if err := regular(root, full); err != nil {
+		return false, err
+	}
+	info, err := root.Lstat(full)
+	if err != nil {
+		return false, err
+	}
+	return singleRegular(info) && identifyVolume(info, stamp.MD5) == stamp, nil
+}
+
+// Check spelling differences after extraction. A case-folded match is
+// only a hint; separate files still need separate verification.
+func (p *Plan) includeArchiveExtras(ctx context.Context, root *os.Root, base string, zr *zip.Reader, r *volumeReceipt) error {
 	p.Files = p.Files[:len(p.Files):len(p.Files)]
-	known := make(map[string]bool, len(p.Files))
+	known := make(map[string]string, len(p.Files))
 	for _, f := range p.Files {
-		known[strings.ToLower(f.Path)] = true
+		known[strings.ToLower(f.Path)] = f.Path
 	}
 	for _, entry := range zr.File {
 		name, err := safeName(entry.Name)
 		if err != nil {
 			return err
 		}
-		if entry.FileInfo().IsDir() || known[strings.ToLower(name)] {
+		rel := known[strings.ToLower(name)]
+		if entry.FileInfo().IsDir() || rel == name {
 			continue
+		}
+		if rel != "" {
+			info, err := root.Lstat(path.Join(base, "game", name))
+			if err != nil {
+				return err
+			}
+			same, err := sameMember(root, base, rel, identifyVolume(info, ""))
+			if err != nil {
+				return err
+			}
+			if same {
+				if r.Aliases == nil {
+					r.Aliases = make(map[string]string)
+				}
+				r.Aliases[name] = rel
+				continue
+			}
 		}
 		file, err := archiveIdentity(ctx, entry, name)
 		if err != nil {
@@ -276,6 +315,26 @@ func encodeOwnership(root *os.Root, r Record, files installedFiles) ([]byte, err
 	}
 	p.Files = files
 	if r.Receipt != nil {
+		for name, rel := range r.Receipt.Aliases {
+			v, ok := p.Files[name]
+			if !ok {
+				continue
+			}
+			// Rebuilding from the ZIP must prove that its spelling still
+			// resolves to the manifest member, even on case-sensitive media.
+			if clean, err := safeName(rel); err != nil || clean != rel || strings.ToLower(name) != strings.ToLower(rel) {
+				return nil, ErrStorageChanged
+			}
+			same, err := sameMember(root, recordBase(r), rel, v)
+			if err != nil {
+				return nil, err
+			}
+			if !same {
+				return nil, ErrStorageChanged
+			}
+			delete(p.Files, name)
+			p.Files[rel] = v
+		}
 		for _, rel := range r.Receipt.Excluded {
 			delete(p.Files, rel)
 		}

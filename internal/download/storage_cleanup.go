@@ -96,7 +96,6 @@ func storageEvidence(ctx context.Context, c *storageChannel) (*storageCandidate,
 	}
 	receipt := record.Receipt
 	s.cutoff = record.installationCutoff()
-	completed := record.CompletedAt
 	if receipt == nil {
 		// Reopen a legacy group after a partial cleanup without changing either
 		// launcher completion record or treating a truncated archive as complete.
@@ -120,7 +119,6 @@ func storageEvidence(ctx context.Context, c *storageChannel) (*storageCandidate,
 			if saved.CompletedAt.IsZero() || saved.CompletedAt.After(record.CompletedAt) {
 				return nil, ErrStorageChanged
 			}
-			completed = saved.CompletedAt
 			s.cutoff = min(s.cutoff, saved.installationCutoff())
 			saved.InstalledNS = record.InstalledNS
 			saved.CompletedAt = record.CompletedAt
@@ -175,7 +173,7 @@ func storageEvidence(ctx context.Context, c *storageChannel) (*storageCandidate,
 			if current.Device != v.Device || current.Inode != v.Inode {
 				continue
 			}
-			if info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > completed.UnixNano() {
+			if info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > s.cutoff {
 				continue
 			}
 			if current.Changed != v.Changed || s.isolated[i] != "" {

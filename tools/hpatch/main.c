@@ -143,6 +143,19 @@ int main(int argc, char **argv) {
         fail("cannot sync output");
         goto done;
     }
+    // Report the actual writer's identity, never a fresh lookup of argv[3].
+    struct stat produced;
+    if (fstat(output.fd, &produced) != 0 || !S_ISREG(produced.st_mode) ||
+        produced.st_nlink != 1 || produced.st_size != (off_t)expected) {
+        fail("cannot verify output identity");
+        goto done;
+    }
+    if (printf("%" PRId64 " %" PRIu64 " %" PRId64 "\n", (int64_t)produced.st_dev,
+               (uint64_t)produced.st_ino, (int64_t)produced.st_ctimespec.tv_sec * 1000000000
+               + produced.st_ctimespec.tv_nsec) < 0 || fflush(stdout) != 0) {
+        fail("cannot report output identity");
+        goto done;
+    }
     result = 0;
 done:
     free(cache);

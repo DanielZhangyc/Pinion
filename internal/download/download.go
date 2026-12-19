@@ -713,9 +713,6 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 	plan.verified = make(installedFiles, len(plan.Files))
 	written := make(installedFiles, len(plan.Files))
 	defer written.saveInterrupted(gr, base, &result)
-	if err := plan.includeArchiveExtras(ctx, zr); err != nil {
-		return record, err
-	}
 	var extracted int64
 	emit(StageExtracting, "", 0, unpacked)
 	for i, f := range zr.File {
@@ -746,6 +743,9 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 			return record, err
 		}
 		extracted += int64(f.UncompressedSize64)
+	}
+	if err := plan.includeArchiveExtras(ctx, gr, base, zr, receipt); err != nil {
+		return record, err
 	}
 	if err := local.Close(); err != nil {
 		return record, err

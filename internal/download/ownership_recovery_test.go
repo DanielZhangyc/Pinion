@@ -18,7 +18,7 @@ import (
 )
 
 func TestOwnershipOrigin(t *testing.T) {
-	for _, mode := range []string{"replacement", "preexisting", "switch", "extra"} {
+	for _, mode := range []string{"replacement", "preexisting", "switch", "switch-volume", "extra"} {
 		t.Run(mode, func(t *testing.T) {
 			m := storageManager(t)
 			root := installationRoot(t, m, Arknights)
@@ -35,7 +35,8 @@ func TestOwnershipOrigin(t *testing.T) {
 				requireOK(t, root.Mkdir(proof, 0700))
 			}
 			var unlock []func()
-			if mode == "switch" {
+			switchBack := mode == "switch" || mode == "switch-volume"
+			if switchBack {
 				for i := range 2 {
 					unlock = append(unlock, protectPack(t, root, packName(base, i)))
 				}
@@ -48,13 +49,20 @@ func TestOwnershipOrigin(t *testing.T) {
 				}
 			})
 			requireOK(t, err)
-			if mode == "switch" {
+			if switchBack {
 				legacyRecords(t, root, r)
 				requireOK(t, root.Remove(proof))
 				requireOK(t, root.WriteFile("incoming", []byte("settings"), 0600))
 				requireOK(t, root.Rename("incoming", name))
 				for _, release := range unlock {
 					release()
+				}
+				if mode == "switch-volume" {
+					first := packName(base, 0)
+					data, err := root.ReadFile(first)
+					requireOK(t, err)
+					requireOK(t, root.Rename(first, "original-pack"))
+					requireOK(t, root.WriteFile(first, data, 0600))
 				}
 				b, other := localPlan(t, root, Arknights, "1.1")
 				b.Version = p.Version
@@ -67,6 +75,18 @@ func TestOwnershipOrigin(t *testing.T) {
 				requireOK(t, err)
 				if !restored.CompletedAt.After(r.CompletedAt) {
 					t.Fatal("activation did not refresh")
+				}
+				if mode == "switch-volume" {
+					s := scanTestStorage(t, New(m.root))
+					result := s.CleanChannel(t.Context(), Arknights)
+					if result.Removed != 0 || s.Channels[Arknights].Volumes != 0 {
+						t.Fatalf("offered or removed replacement after switch: %+v", result)
+					}
+					for i, pack := range p.Packs {
+						requireOK(t, verifyFile(t.Context(), root, packName(base, i), pack.Size, pack.MD5))
+					}
+					requireOK(t, verifyFile(t.Context(), root, "original-pack", p.Packs[0].Size, p.Packs[0].MD5))
+					return
 				}
 			}
 			if mode == "extra" {
@@ -169,6 +189,7 @@ func TestOwnershipStandalone(t *testing.T) {
 			// without changing the original standalone receipt.
 			requireOK(t, root.WriteFile("incoming", []byte("settings"), 0600))
 			requireOK(t, root.Rename("incoming", path.Join(base, "game/config.ini")))
+			requireOK(t, root.WriteFile(path.Join(base, "game/extra.save"), []byte("mine"), 0600))
 			r := s.record
 			r.CompletedAt = time.Now().UTC()
 			legacyRecords(t, root, r)
@@ -186,6 +207,7 @@ func TestOwnershipStandalone(t *testing.T) {
 			if _, ok := files["config.ini"]; ok {
 				t.Fatal("ignored older receipt cutoff")
 			}
+			requireBytes(t, root, path.Join(base, "game/extra.save"), "mine")
 			requireProof(t, root, base, "Arknights.exe")
 			continue
 		}

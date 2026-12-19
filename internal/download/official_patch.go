@@ -633,17 +633,18 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 			}
 		}
 		r, changed := pp.recipes[f.Path]
+		var produced verifiedVolume
 		if !changed {
-			err = copyPatchBase(ctx, root, path.Join(recordBase(old), "game", f.Path), tmp, f)
+			err = copyPatchBase(ctx, root, path.Join(recordBase(old), "game", f.Path), tmp, f, &produced)
 		} else if r.source == "" {
-			err = extractPatchOne(ctx, root, entries[r.archive], pp.password, tmp)
+			err = extractPatchOne(ctx, root, entries[r.archive], pp.password, tmp, &produced)
 		} else {
 			source := path.Join(recordBase(old), "game", r.source)
 			if err = verifyFile(ctx, root, source, r.baseSize, r.baseMD5); err == nil {
 				err = extractPatchOne(ctx, root, entries[r.archive], pp.password, diff)
 			}
 			if err == nil {
-				err = applyHDiff(ctx, filepath.Join(root.Name(), source), filepath.Join(root.Name(), diff), filepath.Join(root.Name(), tmp), f.Size)
+				err = applyHDiff(ctx, filepath.Join(root.Name(), source), filepath.Join(root.Name(), diff), filepath.Join(root.Name(), tmp), f.Size, &produced)
 			}
 			removeErr := root.Remove(diff)
 			if !errors.Is(removeErr, os.ErrNotExist) {
@@ -656,6 +657,9 @@ func applyPatch(ctx context.Context, root *os.Root, p Plan, base string, old Rec
 		info, err := verifiedFile(ctx, root, tmp, f.Size, f.MD5)
 		if err != nil {
 			return empty, err
+		}
+		if !singleRegular(info) || identifyVolume(info, "") != produced {
+			return empty, ErrStorageChanged
 		}
 		if err := regular(root, dest); err != nil {
 			return empty, err
@@ -758,7 +762,20 @@ func candidateMatches(ctx context.Context, root *os.Root, name string, f File) (
 	return err == nil, err
 }
 
-func copyPatchBase(ctx context.Context, root *os.Root, source, dest string, f File) error {
+// A verified read of the staging path alone cannot prove who wrote the
+// file. Capture the writer's stamp before closing every installable output.
+func closePatchOutput(out *os.File, produced []*verifiedVolume) error {
+	if len(produced) == 0 {
+		return out.Close()
+	}
+	info, err := out.Stat()
+	if err == nil {
+		*produced[0] = identifyVolume(info, "")
+	}
+	return errors.Join(err, out.Close())
+}
+
+func copyPatchBase(ctx context.Context, root *os.Root, source, dest string, f File, produced ...*verifiedVolume) error {
 	if err := verifyFile(ctx, root, source, f.Size, f.MD5); err != nil {
 		return err
 	}
@@ -772,10 +789,10 @@ func copyPatchBase(ctx context.Context, root *os.Root, source, dest string, f Fi
 		return err
 	}
 	_, copyErr := io.Copy(out, &contextReader{ctx: ctx, r: in})
-	return errors.Join(copyErr, out.Close())
+	return errors.Join(copyErr, closePatchOutput(out, produced))
 }
 
-func extractPatchOne(ctx context.Context, root *os.Root, f *zip.File, password, dest string) error {
+func extractPatchOne(ctx context.Context, root *os.Root, f *zip.File, password, dest string, produced ...*verifiedVolume) error {
 	if f == nil {
 		return errors.New("missing patch ZIP entry")
 	}
@@ -788,7 +805,7 @@ func extractPatchOne(ctx context.Context, root *os.Root, f *zip.File, password, 
 		return errors.Join(err, in.Close())
 	}
 	n, copyErr := io.Copy(out, &contextReader{ctx: ctx, r: in})
-	closeErr := errors.Join(in.Close(), out.Close())
+	closeErr := errors.Join(in.Close(), closePatchOutput(out, produced))
 	if err := errors.Join(copyErr, closeErr); err != nil {
 		return err
 	}

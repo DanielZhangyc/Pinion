@@ -1,0 +1,310 @@
+package download
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"syscall"
+	"testing"
+
+	"pinion/internal/paths"
+)
+
+// Use the normal read/cancellation boundaries, as in cancelAfterRemoval.
+// Replace an open Go output before its writer closes, or the helper's output
+// immediately on its return. Never cancel or substitute a verification result.
+type swapPatchOutput struct {
+	context.Context
+	root    *os.Root
+	name    string
+	swapped bool
+	err     error
+}
+
+func (c *swapPatchOutput) Err() error {
+	if !c.swapped && c.err == nil {
+		if _, err := c.root.Lstat(c.name); err == nil {
+			c.err = c.root.Rename("incoming", c.name)
+			c.swapped = c.err == nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			c.err = err
+		}
+	}
+	return c.Context.Err()
+}
+
+func patchList(t *testing.T, files ...File) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	for _, f := range files {
+		requireOK(t, json.NewEncoder(&buf).Encode(f))
+	}
+	key, err := hex.DecodeString("c0f30e1ce763bbc21cc355a34303ac50399444bff68c4a22af398c0a166ee143")
+	requireOK(t, err)
+	iv, err := hex.DecodeString("33467861192750649501937264608400")
+	requireOK(t, err)
+	block, err := aes.NewCipher(key)
+	requireOK(t, err)
+	pad := aes.BlockSize - buf.Len()%aes.BlockSize
+	data := append(buf.Bytes(), bytes.Repeat([]byte{byte(pad)}, pad)...)
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(data, data)
+	return data
+}
+
+// One archive exercises replacement, copying the unchanged config, and an
+// uncompressed HDIFFSF20 step that copies "settings" and appends '!'.
+func writerPatch(t *testing.T, root *os.Root, old Record) (Plan, string) {
+	t.Helper()
+	file := func(name, data string) File {
+		return File{Path: name, Size: int64(len(data)), MD5: sumMD5([]byte(data))}
+	}
+	exe := file("Endfield.exe", "endfield 2.0")
+	config := file("config.ini", "settings")
+	asset := file("asset.bin", "settings!")
+	const patchName = "vfs_files/vfs_patch/asset.hdiff"
+	diff := append([]byte("HDIFFSF20&\x00"), 9, 8, 2, 7, 10, 0, 6, 1, 0, 0, 8, 0, 1, 0, 8, '!')
+	pp := &patchPlan{oldVersion: old.Version, oldManifest: old.ManifestMD5, v2: true,
+		manifest: patchList(t, exe, config, asset), recipes: map[string]patchRecipe{
+			exe.Path:   {archive: exe.Path},
+			asset.Path: {archive: patchName, source: config.Path, baseSize: config.Size, baseMD5: config.MD5},
+		}}
+	pp.verify.Move = []File{exe}
+	pp.verify.Patch = []File{asset}
+	requireOK(t, validatePatchVerify(map[string]File{exe.Path: exe, config.Path: config, asset.Path: asset}, pp))
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for _, entry := range []struct {
+		name string
+		data []byte
+	}{
+		{exe.Path, []byte("endfield 2.0")}, {patchName, diff}, {"package_files", patchList(t, exe)}, {"game_files", nil},
+	} {
+		out, err := w.Create(entry.name)
+		requireOK(t, err)
+		_, err = out.Write(entry.data)
+		requireOK(t, err)
+	}
+	requireOK(t, w.Close())
+	p := Plan{Game: old.Game, Version: "2.0", ManifestMD5: sumMD5(pp.manifest), ManifestBytes: int64(len(pp.manifest)), Files: []File{exe, config, asset}, DownloadBytes: int64(buf.Len()), UnpackedBytes: exe.Size + config.Size + asset.Size, Differential: true, patch: pp}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), p.DownloadBytes)
+	requireOK(t, err)
+	p.archiveFiles, pp.expanded, err = inspectPatchArchive(zr)
+	requireOK(t, err)
+	parts := [][]byte{buf.Bytes()[:buf.Len()/2], buf.Bytes()[buf.Len()/2:]}
+	var volumes []verifiedVolume
+	for _, data := range parts {
+		p.Packs = append(p.Packs, Pack{URL: "https://launcher.hypergryph.com/", MD5: sumMD5(data), Size: int64(len(data))})
+		volumes = append(volumes, verifiedVolume{MD5: sumMD5(data), Size: int64(len(data))})
+	}
+	pp.identity = volumeGroupID(volumes)
+	requireOK(t, p.validate(true))
+	base, err := prepareVersion(root, p)
+	requireOK(t, err)
+	cache := patchCacheBase(base, pp)
+	for _, dir := range []string{path.Join(cache, "cache"), path.Join(base, "game"), path.Join(base, "patch-staging")} {
+		requireOK(t, makeDirs(root, dir))
+	}
+	for i, data := range parts {
+		requireOK(t, root.WriteFile(packName(cache, i), data, 0600))
+	}
+	return p, base
+}
+
+func TestOwnershipPatchWriters(t *testing.T) {
+	for i, kind := range []string{"replace", "copy", "synthesize", "normal"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Setenv(paths.DataRootEnvironment, t.TempDir())
+			m := storageManager(t)
+			root := installationRoot(t, m, Endfield)
+			first, _ := localPlan(t, root, Endfield, "1.0")
+			old, err := m.Install(t.Context(), first, nil)
+			requireOK(t, err)
+			p, base := writerPatch(t, root, old)
+			lock, err := root.Open(".lock")
+			requireOK(t, err)
+			defer lock.Close()
+			requireOK(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+			cache := patchCacheBase(base, p.patch)
+			receipt := &volumeReceipt{Differential: p.patch.identity, Volumes: make([]verifiedVolume, len(p.Packs))}
+			for j, pack := range p.Packs {
+				requireOK(t, m.fetchVolume(t.Context(), root, pack, packName(cache, j), &receipt.Volumes[j], nil))
+			}
+			ctx := t.Context()
+			swap := &swapPatchOutput{Context: ctx, root: root, name: path.Join(base, "patch-staging", fmt.Sprintf("%d.tmp", i))}
+			if kind != "normal" {
+				data := []string{"endfield 2.0", "settings", "settings!"}[i]
+				requireOK(t, root.WriteFile("incoming", []byte(data), 0600))
+				requireOK(t, verifyFile(ctx, root, "incoming", p.Files[i].Size, p.Files[i].MD5))
+				ctx = swap
+			}
+			r, err := applyPatch(ctx, root, p, base, old, receipt, func(string, string, int64, int64) {})
+			requireOK(t, swap.err)
+			if kind == "normal" {
+				requireOK(t, err)
+				requireOK(t, r.CleanupWarning)
+				requireProof(t, installationRoot(t, New(m.root), Endfield), base, "Endfield.exe", "config.ini", "asset.bin", "game_files", "package_files")
+				requireBytes(t, root, path.Join(base, "game/asset.bin"), "settings!")
+				for j := range p.Packs {
+					requireGone(t, root, packName(cache, j))
+				}
+				return
+			}
+			if !swap.swapped {
+				t.Fatalf("swap was not reached: %v", err)
+			}
+			if err == nil {
+				files, readErr := loadOwnership(installationRoot(t, New(m.root), Endfield), r)
+				requireOK(t, readErr)
+				t.Fatalf("replacement published, proof stamp for %s: %+v", p.Files[i].Path, files[p.Files[i].Path])
+			}
+			if !errors.Is(err, ErrStorageChanged) {
+				t.Fatal(err)
+			}
+			requireOK(t, verifyFile(t.Context(), root, swap.name, p.Files[i].Size, p.Files[i].MD5))
+			requireGone(t, root, path.Join(base, proofName))
+			requireGone(t, root, path.Join(base, "completed.json"))
+			for j, pack := range p.Packs {
+				requireOK(t, verifyFile(t.Context(), root, packName(cache, j), pack.Size, pack.MD5))
+			}
+			current, err := New(m.root).LoadRecord(Endfield)
+			requireOK(t, err)
+			if current.ManifestMD5 != old.ManifestMD5 {
+				t.Fatal("replaced active version")
+			}
+		})
+	}
+}
+
+func TestOwnershipSpelling(t *testing.T) {
+	for _, kind := range []string{"initial", "pause", "root-retry", "proof-retry", "different-inode", "replaced-retry", "legacy"} {
+		t.Run(kind, func(t *testing.T) {
+			m := storageManager(t)
+			root := installationRoot(t, m, Arknights)
+			p, base := localPlan(t, root, Arknights, "1.0")
+			const exe = "Arknights.exe"
+			const lower = "arknights.exe"
+			var archive []byte
+			for i := range p.Packs {
+				data, err := root.ReadFile(packName(base, i))
+				requireOK(t, err)
+				archive = append(archive, data...)
+			}
+			archive = bytes.ReplaceAll(archive, []byte(exe), []byte(lower))
+			zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+			requireOK(t, err)
+			p.archiveFiles, p.UnpackedBytes, err = inspectPatchArchive(zr)
+			requireOK(t, err)
+			if p.archiveFiles[0].name != lower || p.Files[0].Path != exe {
+				t.Fatal("missing spelling difference")
+			}
+			for i, pack := range p.Packs {
+				data := archive[:pack.Size]
+				archive = archive[pack.Size:]
+				p.Packs[i].MD5 = sumMD5(data)
+				requireOK(t, root.WriteFile(packName(base, i), data, 0600))
+			}
+			requireOK(t, root.WriteFile("case-probe", nil, 0600))
+			_, err = root.Stat("CASE-PROBE")
+			sensitive := errors.Is(err, os.ErrNotExist)
+			if !sensitive {
+				requireOK(t, err)
+			}
+			t.Logf("case sensitive: %v", sensitive)
+			game := path.Join(base, "game")
+			if sensitive {
+				requireOK(t, makeDirs(root, game))
+				requireOK(t, root.WriteFile(path.Join(game, exe), []byte("arknights 1.0"), 0600))
+			}
+			proof := path.Join(base, proofName)
+			replaced := kind == "different-inode" || kind == "replaced-retry"
+			blocked := kind == "proof-retry" || kind == "replaced-retry"
+			if kind == "root-retry" {
+				requireOK(t, root.Mkdir("completed.json.tmp", 0700))
+			}
+			if blocked {
+				requireOK(t, root.Mkdir(proof, 0700))
+			}
+			var unlock []func()
+			if kind == "legacy" {
+				for i := range p.Packs {
+					unlock = append(unlock, protectPack(t, root, packName(base, i)))
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r, err := m.Install(ctx, p, func(e Progress) {
+				if e.Stage != StageVerifying || e.DoneBytes != 0 {
+					return
+				}
+				if kind == "pause" {
+					cancel()
+				}
+				if replaced {
+					requireOK(t, root.Rename(path.Join(game, exe), "original"))
+					requireOK(t, root.WriteFile(path.Join(game, exe), []byte("arknights 1.0"), 0600))
+				}
+			})
+			if kind == "pause" || kind == "root-retry" {
+				if err == nil || kind == "pause" && !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				if kind == "root-retry" {
+					requireOK(t, root.Remove("completed.json.tmp"))
+				}
+				r, err = New(m.root).Install(t.Context(), p, nil)
+			}
+			requireOK(t, err)
+			if blocked || kind == "legacy" {
+				if r.CleanupWarning == nil {
+					t.Fatal("no proof warning")
+				}
+				requireOK(t, root.Remove(proof))
+				if kind == "legacy" {
+					for _, release := range unlock {
+						release()
+					}
+					legacyRecords(t, root, r)
+					r, err = New(m.root).LoadRecord(Arknights)
+					requireOK(t, err)
+				}
+				result := scanTestStorage(t, New(m.root)).CleanChannel(t.Context(), Arknights)
+				if kind == "legacy" && sensitive {
+					if result.Removed != 0 {
+						t.Fatal("unrelated executable accepted")
+					}
+					return
+				}
+				if result.Err != nil || result.Removed != 2 {
+					t.Fatal(result)
+				}
+			} else {
+				requireOK(t, r.CleanupWarning)
+			}
+			reopened := installationRoot(t, New(m.root), Arknights)
+			files, err := loadOwnership(reopened, r)
+			requireOK(t, err)
+			if sensitive || replaced {
+				if _, ok := files[exe]; ok {
+					t.Fatal("claimed a distinct file")
+				}
+				if !sensitive && files[lower].Inode != 0 {
+					t.Fatal("claimed a replacement by alias")
+				}
+				requireBytes(t, root, path.Join(game, exe), "arknights 1.0")
+				return
+			}
+			requireProof(t, reopened, base, exe, "config.ini")
+			if len(files) != 2 {
+				t.Fatalf("duplicate spelling: %v", files)
+			}
+		})
+	}
+}
