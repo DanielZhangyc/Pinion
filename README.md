@@ -31,24 +31,24 @@ Pinion 是面向 Apple Silicon Mac 的非官方启动器，目前支持《明日
 
 需要 **Apple Silicon Mac、macOS 15 或更新版本，以及 Rosetta 2**。
 
-从 [GitHub Releases](https://github.com/DanielZhangyc/Pinion/releases/latest) 下载 DMG，将 `Pinion.app` 拖入“应用程序”目录即可使用。也可按[构建指南](CONTRIBUTING.md#构建应用)从源码构建。
+从 [GitHub Releases](https://github.com/DanielZhangyc/Pinion/releases/latest) 下载 DMG，将 `Pinion.app` 拖入“应用程序”目录即可使用。如需从源码构建，请见[构建指南](CONTRIBUTING.md#构建应用)。
 
-1. 首次打开时，Pinion 会复用兼容的 FineWine 运行环境。全新安装需联网下载约 463 MiB 的运行包，建议预留至少 2 GB 可用空间。下载中断后可以继续。缺少 Rosetta 时，按应用提示安装。
-2. 在设置中选择游戏下载目录，进入游戏页下载所需游戏。明日方舟可在游戏页切换官服或 B 服。
-3. 下载完成后点击“启动游戏”。首次启动会自动创建容器；终末地还会联网准备官方启动组件。
+1. 首次打开时，按提示完成 Rosetta 2 与 FineWine 安装。首次下载 FineWine 约 463 MiB，建议预留至少 2 GB 可用空间。
+2. 在设置中选择游戏下载目录，再进入对应游戏页下载游戏。明日方舟可在游戏页切换官服或 B 服。
+3. 下载完成后点击“启动游戏”。首次启动会完成初始化，终末地首次启动需要联网。
 
-启动器与已安装游戏均会自动检查更新。游戏支持官方差分更新、完整更新和断点续传。
+启动器与已安装游戏会自动检查更新，游戏支持官方差分更新、完整更新和断点续传。
 
-FineWine 可独立更新。在“设置 → 游戏运行环境”中点击“检查运行环境更新”，有新版本时可选择更新、暂停或继续。Pinion 会验证签名和文件内容，适用时只下载增量包。可选更新失败时仍可使用当前版本。需要离线准备运行环境时，可按[构建指南](CONTRIBUTING.md#构建应用)制作内置运行包的版本。
+更新 FineWine 请在“设置 → 运行环境”点击“检查更新”，发现新版本后点击“更新运行环境”。
 
 ## MAA 与 MAAEnd
 
-Pinion 提供 **MAA 模式**，可在启动游戏时自动启用 FineWine 后台桥接与 16:9 窗口（退出或切回正常游玩时自动恢复原分辨率）。由于官方原版暂不支持该桥接，需配合对应的 Fork 版本使用：
+Pinion 提供 **MAA 模式**，启动游戏时会自动开启后台桥接并切换为 16:9 窗口，退出或切回正常游玩后自动恢复原分辨率。官方原版暂不支持该桥接，请使用对应的 Fork 版本。
 
 - **明日方舟**：[DanielZhangyc/MaaMacGui](https://github.com/DanielZhangyc/MaaMacGui)（[Releases](https://github.com/DanielZhangyc/MaaMacGui/releases)）
 - **明日方舟：终末地**：[DanielZhangyc/MaaEnd](https://github.com/DanielZhangyc/MaaEnd)（[Releases](https://github.com/DanielZhangyc/MaaEnd/releases)）
 
-使用时请为 MAA / MAAEnd 授予 macOS 屏幕录制权限；明日方舟需在游戏设置中将 UI 缩放设为 `100%`。
+使用前请为 MAA / MAAEnd 授予 macOS 屏幕录制权限。运行明日方舟时，还需在游戏设置中将 UI 缩放设为 `100%`。
 
 ## 路线图
 
@@ -77,33 +77,37 @@ Pinion 提供 **MAA 模式**，可在启动游戏时自动启用 FineWine 后台
 
 **能复用已有游戏吗？**
 
-可在设置中选择已有的 Pinion 下载根目录。暂不支持导入其他启动器的安装，也不支持接管现有 Wine / CrossOver 容器。
+可以在设置中选择已有的 Pinion 下载根目录。暂不支持导入其他启动器的游戏，也不支持接管现有 Wine 或 CrossOver 容器。
 
 **明日方舟官服和 B 服可以同时安装吗？**
 
-可以。两个渠道分别安装在下载目录的 `arknights` 和 `arknights-bilibili` 中，使用各自的游戏容器和登录状态；一个渠道运行时，不影响另一个渠道更新。B 服使用游戏内的 B 站账号登录。
+可以。两个渠道分别安装在下载目录的 `arknights` 和 `arknights-bilibili` 中，容器与登录状态相互独立，其中一个运行时不影响另一个更新。B 服使用游戏内的 B 站账号登录。
 
 **没看到 B 服登录窗口怎么办？**
 
-可通过三指上滑打开调度中心或 `⌘ + Tab` 切换到 B 站登录窗口，完成登录后再返回游戏。首次登录或登录状态失效时可能出现此情况。
+首次登录或登录失效时可能出现此情况。三指上滑打开调度中心，或按 `⌘ + Tab` 切到 B 站登录窗口，完成登录后再返回游戏。
 
 **下载中断需要重下吗？**
 
-保留原下载目录，重新打开后继续即可。
+不需要。游戏与 FineWine 下载均支持暂停和续传，保留原目录重新打开继续即可。
 
 **支持自动更新游戏吗？**
 
-支持自动检查游戏版本，并在点击“更新游戏”后安装官方差分包或完整包；差分异常时可手动切换为完整更新。自动下载安装和预下载尚未支持。
+支持自动检查更新，点击“更新游戏”后可安装官方差分包或完整包。差分更新异常时可手动改用完整更新。自动下载安装与预下载尚未支持。
+
+**可以离线准备运行环境吗？**
+
+可以，按[离线包构建指南](CONTRIBUTING.md#内置运行环境的离线包)制作内置 FineWine 的应用包即可。
 
 **运行环境准备或游戏启动失败怎么办？**
 
-先检查网络、磁盘空间和 Rosetta。环境准备失败可在设置中重试；游戏启动失败可点击“查看日志”查看原因。如果点启动后立即失败，可在退出游戏后进入“设置 → 游戏运行环境”，点击“修复启动环境”。此功能会备份移开损坏的 Wine 启动缓存，由下次启动重建；游戏文件和存档会保留。
+先检查网络、磁盘空间和 Rosetta 2。环境准备失败可在设置中重试，游戏启动失败可点击“查看日志”排查。
 
-如无法解决问题，可附上日志提交 issue 反馈。
+若点启动后立即失败，请先退出游戏，在“设置 → 运行环境”的启动缓存一行点击“修复启动环境”。该操作会移开损坏的 Wine 启动缓存并在下次启动时重建，不删除游戏文件和存档。仍无法解决时，请附上日志提交 Issue。
 
 ## 贡献指南
 
-开发需要 macOS、Xcode 26 或更新版本、direnv、Go 和 MinGW-w64。在项目根目录运行：
+开发需要 macOS、Xcode 26 或更新版本、direnv、Go 和 MinGW-w64。在项目根目录依次运行以下命令启动开发版本。
 
 ```sh
 direnv allow .
@@ -111,8 +115,7 @@ direnv exec . go mod download
 make dev
 ```
 
-提交前运行 `make check`。构建、目录说明和调试方法见 [CONTRIBUTING.md](CONTRIBUTING.md)；AI 辅助贡献请遵守 [LLM 使用政策](LLM_POLICY.md)。欢迎通过 Issue 反馈问题或提出建议，也欢迎提交 Pull Request。
-
+提交前运行 `make check`。构建、目录说明与调试方法见 [CONTRIBUTING.md](CONTRIBUTING.md)，AI 辅助贡献请遵守 [LLM 使用政策](LLM_POLICY.md)。欢迎提交 Issue 或 Pull Request。
 
 ## 致谢
 
