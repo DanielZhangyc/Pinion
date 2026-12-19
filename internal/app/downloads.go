@@ -16,14 +16,21 @@ type DownloadState struct {
 	Differential                           bool
 }
 
-func (a *App) OnChooseDirectory(fn func())                  { a.onChooseDirectory = fn }
-func (a *App) OnDownload(fn func(string))                   { a.onDownload = fn }
-func (a *App) OnFullUpdate(fn func(string))                 { a.onFullUpdate = fn }
-func (a *App) OnOpenDownload(fn func(string))               { a.onOpenDownload = fn }
-func (a *App) SetDownload(game string, state DownloadState) { a.downloads[game] = state }
+func (a *App) OnChooseDirectory(fn func())    { a.onChooseDirectory = fn }
+func (a *App) OnDownload(fn func(string))     { a.onDownload = fn }
+func (a *App) OnFullUpdate(fn func(string))   { a.onFullUpdate = fn }
+func (a *App) OnOpenDownload(fn func(string)) { a.onOpenDownload = fn }
+func (a *App) SetDownload(game string, state DownloadState) {
+	a.dismissUninstall(game)
+	a.downloads[game] = state
+}
 
 func (a *App) SetDownloadDirectory(path string, busy bool, err error) {
 	if busy || path != a.downloadDirectory {
+		a.dismissUninstall(a.selectedGame())
+		if path != a.downloadDirectory {
+			clear(a.uninstalls)
+		}
 		a.closeStorage()
 	}
 	a.downloadDirectory, a.directoryBusy, a.directoryError = path, busy, ""
@@ -46,11 +53,15 @@ func (a *App) SetChannelSaveError(err error) {
 
 // SetArknightsChannel restores a saved channel; unknown values select official.
 func (a *App) SetArknightsChannel(game string) {
+	previous := a.selectedGame()
 	a.arknightsChannel = 0
 	for i, channel := range arknightsChannels {
 		if channel == game {
 			a.arknightsChannel = i
 		}
+	}
+	if previous != a.selectedGame() {
+		a.dismissUninstall(previous)
 	}
 }
 
@@ -76,7 +87,7 @@ func (a *App) channelPill(c *ui.Context) {
 		if idx < 0 || idx >= len(arknightsChannels) || idx == a.arknightsChannel {
 			return
 		}
-		a.arknightsChannel = idx
+		a.SetArknightsChannel(arknightsChannels[idx])
 		if a.onSelectChannel != nil {
 			a.onSelectChannel(a.selectedGame())
 		}

@@ -112,6 +112,8 @@ type App struct {
 	onDownload          func(string)
 	onFullUpdate        func(string)
 	onOpenDownload      func(string)
+	onUninstall         func(string) func()
+	uninstalls          map[string]*uninstallPanel
 	runtime             RuntimeState
 	onRuntimeAction     func()
 	runtimeRepair       RuntimeRepairState
@@ -164,6 +166,7 @@ func New() *App {
 		mediaStatus:  "正在检查官方素材…",
 		accentColor:  ui.Hex(defaultAccentHex),
 		downloads:    make(map[string]DownloadState),
+		uninstalls:   make(map[string]*uninstallPanel),
 		gameUpdates:  make(map[string]GameUpdateState),
 		launches:     make(map[string]LaunchState),
 		launchModes:  make(map[string]LaunchModeState),
@@ -255,6 +258,7 @@ func (a *App) navigate(destination page) {
 
 func (a *App) navigateInput(destination page, keyboard bool) {
 	if destination != a.page {
+		a.dismissUninstall(a.selectedGame())
 		a.closeStorage()
 		a.launchMenu.reset()
 		a.endfieldGraphicsOpen = false
@@ -311,6 +315,9 @@ func ceilTo8(v float32) float32 {
 }
 
 func (a *App) View(c *ui.Context) {
+	if game := a.selectedGame(); a.uninstalls[game] != nil {
+		c.OnShortcut(0, ui.KeyEscape, func() { a.dismissUninstall(game) })
+	}
 	colors := a.palette(*c.Theme())
 	accentAnim := ui.Animation{Duration: accentTransitionDuration, Ease: ui.EaseOut}
 	if c.Preferences().ReduceMotion {
@@ -773,7 +780,9 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 			ui.Column(c.Key(gameContentKey(a.page))).FillWidth().Gap(space5).
 				Transition(a.pageTransition(c, enterY, exitY, switchingGame)).
 				Children(func() {
-					launchReady := a.downloads[a.selectedGame()].Stage == "completed"
+					game := a.selectedGame()
+					panel := a.uninstalls[game]
+					launchReady := a.downloads[game].Stage == "completed"
 					ui.Row(c).FillWidth().Gap(space3).AlignItems(ui.Center).Children(func() {
 						reiconColored(c, icon, t.Text)
 						ui.Text(c, title).Label("当前游戏").FontSize(fontTitle).FontWeight(weightSemibold).TextColor(t.Text).SingleLine()
@@ -782,8 +791,14 @@ func (a *App) game(c *ui.Context, title string, icon *ui.SVG, switchingGame bool
 							a.channelPill(c)
 						}
 						ui.Spacer(c).PassThrough()
-						a.launchOptionsTrigger(c, secondaryOpacity)
+						if panel == nil {
+							a.launchOptionsTrigger(c, secondaryOpacity)
+						}
 					})
+					if panel != nil {
+						a.uninstallDetails(c, game, panel)
+						return
+					}
 					if a.page == arknights && a.channelSaveError != "" {
 						message := ui.Text(c, "渠道选择未保存，重启后可能恢复原选择").
 							FontSize(fontBody).FontWeight(weightRegular).TextColor(t.Danger)
@@ -936,7 +951,7 @@ func (a *App) launchMenuItems() []desktopMenuItem {
 					label:   "官服",
 					checked: a.arknightsChannel == 0,
 					onSelect: func() {
-						a.arknightsChannel = 0
+						a.SetArknightsChannel("arknights")
 						if a.onSelectChannel != nil {
 							a.onSelectChannel(a.selectedGame())
 						}
@@ -947,7 +962,7 @@ func (a *App) launchMenuItems() []desktopMenuItem {
 					label:   "B 服",
 					checked: a.arknightsChannel == 1,
 					onSelect: func() {
-						a.arknightsChannel = 1
+						a.SetArknightsChannel("arknights-bilibili")
 						if a.onSelectChannel != nil {
 							a.onSelectChannel(a.selectedGame())
 						}
@@ -1018,6 +1033,13 @@ func (a *App) launchMenuItems() []desktopMenuItem {
 		onSelect: func() {
 			a.navigate(settings)
 		},
+	}, desktopMenuItem{
+		key:         "dir-uninstall",
+		label:       "卸载游戏",
+		icon:        uninstallIcon,
+		destructive: true,
+		disabled:    !a.canUninstall(game),
+		onSelect:    func() { a.beginUninstall(game) },
 	})
 	items = append(items, desktopMenuItem{
 		key:      "files",

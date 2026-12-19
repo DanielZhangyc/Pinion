@@ -22,13 +22,14 @@ const (
 )
 
 type desktopMenuItem struct {
-	key      string
-	label    string
-	icon     *ui.SVG
-	checked  bool
-	disabled bool
-	onSelect func()
-	children []desktopMenuItem
+	key         string
+	label       string
+	icon        *ui.SVG
+	checked     bool
+	disabled    bool
+	destructive bool
+	onSelect    func()
+	children    []desktopMenuItem
 }
 
 type desktopMenuState struct {
@@ -180,6 +181,11 @@ func (a *App) renderDesktopMenu(c *ui.Context, key string, st *desktopMenuState,
 		subItems := items[active].children
 		subW := float32(menuSubWidth)
 		subH := menuPanelHeight(len(subItems))
+		for _, item := range subItems {
+			if item.destructive {
+				subH += menuGap + 1 // Divider plus the extra gap before the row.
+			}
+		}
 		canRight := parentX+parentW+menuSubOffset+subW+space4 <= winW
 		canLeft := parentX-menuSubOffset-subW >= space4
 		st.subOnLeft = !canRight && canLeft
@@ -273,6 +279,9 @@ func (a *App) renderDesktopMenu(c *ui.Context, key string, st *desktopMenuState,
 			subPanel.Children(func() {
 				for _, sub := range subItems {
 					leaf := sub
+					if leaf.destructive {
+						ui.Divider(c.Key(leaf.key + "-separator"))
+					}
 					a.renderMenuRow(c, key+"-subitem-"+leaf.key, leaf, false, false, func() {
 						if leaf.onSelect != nil {
 							leaf.onSelect()
@@ -429,20 +438,25 @@ func (a *App) renderMenuRow(
 		radius:      radiusMedium,
 	})
 	row.Children(func() {
+		textColor := t.Text
+		if item.destructive {
+			textColor = t.Danger
+		}
+		if item.disabled {
+			textColor = t.TextMuted
+		}
 		if item.icon != nil {
 			iconColor := t.TextMuted
-			if active || row.Hovered() {
+			if item.destructive {
+				iconColor = textColor
+			} else if active || row.Hovered() {
 				iconColor = t.Text
 			}
 			reiconColored(c, item.icon, iconColor)
 		}
 		weight := weightRegular
-		textColor := t.Text
 		if item.checked || active {
 			weight = weightMedium
-		}
-		if item.disabled {
-			textColor = t.TextMuted
 		}
 		ui.Text(c, item.label).Grow(1).SingleLine().FontSize(fontBody).FontWeight(weight).TextColor(textColor)
 		if hasSub {
