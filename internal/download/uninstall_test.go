@@ -423,9 +423,9 @@ func TestUninstallStandaloneReceipt(t *testing.T) {
 			c, s := cacheCandidate(t, m, Endfield)
 			requireOK(t, s.verifyVolumes(t.Context(), root))
 			requireOK(t, s.saveLegacyReceipt(root))
-			n, err := s.removeVolumes(t.Context(), root)
+			res, err := s.removeVolumes(t.Context(), root)
 			requireOK(t, err)
-			if n != 2 || s.record.Receipt != nil || s.record.InstalledNS != 0 || s.receipt.Ownership != "" {
+			if res.Removed != 2 || res.FreedBytes <= 0 || s.record.Receipt != nil || s.record.InstalledNS != 0 || s.receipt.Ownership != "" {
 				t.Fatal("expected a cleaned pre-upgrade installation")
 			}
 			requireOK(t, syscall.Flock(int(c.lock.Fd()), syscall.LOCK_UN))

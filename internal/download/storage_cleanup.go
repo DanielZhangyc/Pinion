@@ -45,6 +45,12 @@ func activationDigest(root *os.Root, r Record) (string, error) {
 	return ownershipDigest(data), nil
 }
 
+// CacheCleanupResult reports verified volumes removed by MaintainCache.
+type CacheCleanupResult struct {
+	Removed    int
+	FreedBytes int64
+}
+
 // Evidence for one completed version, held only under the installation lock.
 type storageCandidate struct {
 	record    Record
@@ -53,6 +59,7 @@ type storageCandidate struct {
 	cacheBase string
 	receipt   volumeReceipt
 	volumes   map[string]*verifiedVolume
+	flagged   map[string]bool
 	isolated  map[int]string
 	legacy    bool
 	verified  installedFiles
@@ -86,39 +93,138 @@ func (s *storageCandidate) remember(root *os.Root, name string) error {
 	return nil
 }
 
+// PendingCacheHint estimates candidate cache volume count and size via Lstat
+// only. It never reads archives, acquires locks, or authorizes deletion.
+func (m *Manager) PendingCacheHint(installed Record) (volumes int, bytes int64) {
+	if _, err := distributionFor(installed.Game); err != nil || m.root == "" {
+		return 0, 0
+	}
+	parent, err := os.OpenRoot(m.root)
+	if err != nil {
+		return 0, 0
+	}
+	defer parent.Close()
+	if err := checkDirs(parent, string(installed.Game)); err != nil {
+		return 0, 0
+	}
+	root, err := parent.OpenRoot(string(installed.Game))
+	if err != nil {
+		return 0, 0
+	}
+	defer root.Close()
+	addDir := func(dir string) {
+		n, size := countPackDir(root, dir)
+		volumes += n
+		bytes += size
+	}
+	addLegacyDirs := func(base string) {
+		addDir(path.Join(base, "cache"))
+		entries, err := readStorageDir(root, base)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			id, ok := strings.CutPrefix(entry.Name(), "differential-")
+			if ok && validMD5(id) && entry.IsDir() {
+				addDir(path.Join(base, entry.Name(), "cache"))
+			}
+		}
+	}
+	var activeBase string
+	if installed.Directory != "" && validVersion(installed.Version) {
+		base := recordBase(installed)
+		if path.Base(base) == installed.Version || validMD5(installed.ManifestMD5) && path.Base(base) == installed.Version+"-"+installed.ManifestMD5 {
+			activeBase = base
+			if installed.Receipt != nil && installed.Receipt.Differential != "" {
+				if validMD5(installed.Receipt.Differential) {
+					addDir(path.Join(base, "differential-"+installed.Receipt.Differential, "cache"))
+				}
+			} else if installed.Receipt != nil {
+				addDir(path.Join(base, "cache"))
+			} else {
+				addLegacyDirs(base)
+			}
+		}
+	}
+	entries, err := readStorageDir(root, "versions")
+	if err != nil {
+		return volumes, bytes
+	}
+	for _, entry := range entries {
+		base := path.Join("versions", entry.Name())
+		if !entry.IsDir() || base == activeBase {
+			continue
+		}
+		version, suffix, qualified := strings.Cut(entry.Name(), "-")
+		if !validVersion(version) || qualified && !validMD5(suffix) {
+			continue
+		}
+		if info, err := root.Lstat(path.Join(base, "completed.json")); err != nil || !singleRegular(info) {
+			continue
+		}
+		addLegacyDirs(base)
+	}
+	return volumes, bytes
+}
+
+func countPackDir(root *os.Root, dir string) (int, int64) {
+	if err := checkDirs(root, dir); err != nil {
+		return 0, 0
+	}
+	entries, err := readStorageDir(root, dir)
+	if err != nil {
+		return 0, 0
+	}
+	var volumes int
+	var total int64
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), "package.zip.")
+		if !ok || suffix == "" || strings.Trim(suffix, "0123456789") != "" {
+			continue
+		}
+		info, err := root.Lstat(path.Join(dir, entry.Name()))
+		if err != nil || !singleRegular(info) || info.Size() <= 0 {
+			continue
+		}
+		volumes++
+		total += info.Size()
+	}
+	return volumes, total
+}
+
 // MaintainCache runs once per idle installation. The caller holds
 // launch.LockForUpdate. The selected installation must still be current
 // after acquiring the channel's installation lock.
-func (m *Manager) MaintainCache(ctx context.Context, installed Record) (removed int, result error) {
+func (m *Manager) MaintainCache(ctx context.Context, installed Record) (res CacheCleanupResult, result error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return res, err
 	}
 	if installed.binding.Active.Inode == 0 {
-		return 0, ErrStorageChanged
+		return res, ErrStorageChanged
 	}
 	c, err := openStorageChannel(m.root, installed.Game)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	if c == nil {
-		return 0, ErrStorageChanged
+		return res, ErrStorageChanged
 	}
 	defer func() { result = errors.Join(result, c.close()) }()
 	active, err := loadRecord(c.root, c.game)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	binding, err := bindInstallation(c.root, active)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	if binding != installed.binding || binding.Parent != c.parent.inode {
-		return 0, ErrStorageChanged
+		return res, ErrStorageChanged
 	}
 	installed.binding = uninstallBinding{}
 	installed.CleanupWarning = nil
 	if !reflect.DeepEqual(installed, active) {
-		return 0, ErrStorageChanged
+		return res, ErrStorageChanged
 	}
 	versions := []Record{active}
 	result = visitActivated(ctx, c, active, func(old Record, _ installedFiles) error {
@@ -129,7 +235,7 @@ func (m *Manager) MaintainCache(ctx context.Context, installed Record) (removed 
 	// strand other versions, but a broken active binding stops the channel.
 	for i, version := range versions {
 		if err := ctx.Err(); err != nil {
-			return removed, errors.Join(result, err)
+			return res, errors.Join(result, err)
 		}
 		source, err := versionStorage(ctx, c, version)
 		if err != nil {
@@ -140,15 +246,16 @@ func (m *Manager) MaintainCache(ctx context.Context, installed Record) (removed 
 			continue
 		}
 		if source != nil {
-			n, err := source.clean(ctx, c)
-			removed += n
+			part, err := source.clean(ctx, c)
+			res.Removed += part.Removed
+			res.FreedBytes += part.FreedBytes
 			result = errors.Join(result, err)
 			if errors.Is(err, ErrStorageChanged) {
 				break
 			}
 		}
 	}
-	return removed, result
+	return res, result
 }
 
 func checkVersionRecord(root *os.Root, record Record) error {
@@ -260,6 +367,7 @@ func versionStorage(ctx context.Context, c *storageChannel, record Record) (*sto
 		if err := s.findIsolated(ctx, root); err != nil {
 			return nil, err
 		}
+		allowStampOnly := record.Receipt == nil && s.receipt.Differential == ""
 		for i := range s.receipt.Volumes {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -273,14 +381,26 @@ func versionStorage(ctx context.Context, c *storageChannel, record Record) (*sto
 			if err != nil {
 				return nil, err
 			}
-			if !singleRegular(info) || !validMD5(v.MD5) || info.Size() != v.Size || v.Size <= 0 {
+			if !singleRegular(info) || info.Size() != v.Size || v.Size <= 0 {
+				continue
+			}
+			if info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > s.cutoff {
+				continue
+			}
+			if v.MD5 == "" {
+				// Legacy full receipts omit whole-volume MD5 for unflagged
+				// volumes; retry requires an untouched inode, size, and ctime.
+				if !allowStampOnly || s.isolated[i] != "" || info.ModTime().UnixNano() > s.cutoff || identifyVolume(info, "") != *v {
+					continue
+				}
+				s.volumes[name] = v
+				continue
+			}
+			if !validMD5(v.MD5) {
 				continue
 			}
 			current := identifyVolume(info, v.MD5)
 			if current.Device != v.Device || current.Inode != v.Inode {
-				continue
-			}
-			if info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > s.cutoff {
 				continue
 			}
 			// Removing an immutable flag changes ctime too. Check the digest
@@ -411,10 +531,14 @@ func volumeGroupID(volumes []verifiedVolume) string {
 }
 
 func (s *storageCandidate) verifyVolumes(ctx context.Context, root *os.Root) error {
+	return s.verifySelectedVolumes(ctx, root, nil)
+}
+
+func (s *storageCandidate) verifySelectedVolumes(ctx context.Context, root *os.Root, selected map[string]bool) error {
 	for i := range s.receipt.Volumes {
 		name := s.volumeName(i)
 		v := s.volumes[name]
-		if v == nil {
+		if v == nil || selected != nil && !selected[name] {
 			continue
 		}
 		f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -439,8 +563,10 @@ func (s *storageCandidate) verifyVolumes(ctx context.Context, root *os.Root) err
 		}
 		v.MD5 = digest
 	}
-	if id := s.receipt.Differential; id != "" && volumeGroupID(s.receipt.Volumes) != id {
-		return ErrStorageChanged
+	if selected == nil {
+		if id := s.receipt.Differential; id != "" && volumeGroupID(s.receipt.Volumes) != id {
+			return ErrStorageChanged
+		}
 	}
 	return nil
 }
@@ -505,9 +631,9 @@ func publishEvidence(root *os.Root, base, name string, data []byte) (result erro
 	return nil
 }
 
-func (s *storageCandidate) clean(ctx context.Context, c *storageChannel) (int, error) {
+func (s *storageCandidate) clean(ctx context.Context, c *storageChannel) (CacheCleanupResult, error) {
 	if err := s.prepareCleanup(ctx, c); err != nil {
-		return 0, err
+		return CacheCleanupResult{}, err
 	}
 	return s.removeVolumes(ctx, c.root)
 }
@@ -519,8 +645,14 @@ func (s *storageCandidate) prepareCleanup(ctx context.Context, c *storageChannel
 		return proofErr
 	}
 	if s.legacy {
-		if err := s.verifyVolumes(ctx, root); err != nil {
-			return err
+		if s.receipt.Differential != "" {
+			if err := s.verifyVolumes(ctx, root); err != nil {
+				return err
+			}
+		} else if len(s.flagged) != 0 {
+			if err := s.verifySelectedVolumes(ctx, root, s.flagged); err != nil {
+				return err
+			}
 		}
 	} else if proofErr != nil {
 		if len(s.volumes) != len(s.receipt.Volumes) || len(s.isolated) != 0 {
@@ -576,17 +708,17 @@ func (s *storageCandidate) prepareCleanup(ctx context.Context, c *storageChannel
 	return nil
 }
 
-func (s *storageCandidate) removeVolumes(ctx context.Context, root *os.Root) (int, error) {
+func (s *storageCandidate) removeVolumes(ctx context.Context, root *os.Root) (CacheCleanupResult, error) {
 	dir := path.Join(s.cacheBase, "cache")
 	cache, err := root.OpenRoot(dir)
 	if err != nil {
-		return 0, err
+		return CacheCleanupResult{}, err
 	}
 	info, err := cache.Lstat(".")
 	if err != nil || identifyVolume(info, "") != s.files[dir] {
-		return 0, errors.Join(ErrStorageChanged, err, cache.Close())
+		return CacheCleanupResult{}, errors.Join(ErrStorageChanged, err, cache.Close())
 	}
-	removed := 0
+	var res CacheCleanupResult
 	var failures error
 	for i := range s.receipt.Volumes {
 		full := s.volumeName(i)
@@ -613,7 +745,8 @@ func (s *storageCandidate) removeVolumes(ctx context.Context, root *os.Root) (in
 			failures = errors.Join(failures, err)
 			break
 		}
-		removed++
+		res.Removed++
+		res.FreedBytes += v.Size
 	}
-	return removed, errors.Join(failures, cache.Close())
+	return res, errors.Join(failures, cache.Close())
 }

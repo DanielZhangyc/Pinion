@@ -37,6 +37,11 @@ func (d *downloads) maintainCaches(now time.Time) {
 	if d.cachePaused || d.maintenance != nil || d.choosing || d.directory == "" || d.ctx.Err() != nil {
 		return
 	}
+	manager := download.New(d.directory)
+	var best *downloadJob
+	var bestGame string
+	var bestVolumes int
+	var bestBytes int64
 	for _, channel := range launchGames {
 		game := string(channel.id)
 		job := d.jobs[game]
@@ -45,13 +50,19 @@ func (d *downloads) maintainCaches(now time.Time) {
 			now.Before(job.cache.next) || d.screen.GameBusy(game) {
 			continue
 		}
-		ctx, cancel := context.WithCancel(d.ctx)
-		work := &cacheWork{game: game, directory: d.directory, job: job, token: job.token,
-			installed: job.installed, cancel: cancel, released: make(chan struct{})}
-		d.maintenance = work
-		go d.runMaintenance(ctx, work, now)
+		volumes, bytes := manager.PendingCacheHint(job.installed)
+		if best == nil || bytes < bestBytes || bytes == bestBytes && volumes < bestVolumes {
+			best, bestGame, bestVolumes, bestBytes = job, game, volumes, bytes
+		}
+	}
+	if best == nil {
 		return
 	}
+	ctx, cancel := context.WithCancel(d.ctx)
+	work := &cacheWork{game: bestGame, directory: d.directory, job: best, token: best.token,
+		installed: best.installed, cancel: cancel, released: make(chan struct{})}
+	d.maintenance = work
+	go d.runMaintenance(ctx, work, now)
 }
 
 func (d *downloads) runMaintenance(ctx context.Context, work *cacheWork, now time.Time) {

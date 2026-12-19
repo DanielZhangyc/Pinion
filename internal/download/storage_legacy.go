@@ -3,14 +3,21 @@ package download
 import (
 	"archive/zip"
 	"context"
+	"crypto/md5"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -89,9 +96,16 @@ func (s *storageCandidate) discoverLegacy(ctx context.Context, root *os.Root) er
 			return err
 		}
 		st := identifyVolume(info, "")
+		raw := info.Sys().(*syscall.Stat_t)
 		if !singleRegular(info) || info.Size() <= 0 || info.Size() > 2<<30 || info.ModTime().UnixNano() > s.cutoff ||
-			info.Sys().(*syscall.Stat_t).Birthtimespec.Nano() > s.cutoff {
+			raw.Birthtimespec.Nano() > s.cutoff {
 			return ErrStorageChanged
+		}
+		if raw.Flags != 0 {
+			if s.flagged == nil {
+				s.flagged = map[string]bool{}
+			}
+			s.flagged[name] = true
 		}
 		s.receipt.Volumes[i] = st
 		s.volumes[name] = &s.receipt.Volumes[i]
@@ -136,6 +150,7 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 		return err
 	}
 	members := make(map[string]string, len(zr.File))
+	items := make([]legacyMember, 0, len(zr.File))
 	for _, f := range zr.File {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -154,17 +169,14 @@ func (s *storageCandidate) checkLegacyArchive(ctx context.Context, root *os.Root
 		if err := s.remember(root, dest); err != nil {
 			return err
 		}
-		if s.files[dest].Size != int64(f.UncompressedSize64) {
+		if f.UncompressedSize64 > math.MaxInt64 || s.files[dest].Size != int64(f.UncompressedSize64) {
 			return ErrStorageChanged
 		}
 		members[strings.ToLower(dest)] = dest
-		file, err := archiveIdentity(ctx, f, name)
-		if err != nil {
-			return err
-		}
-		if err := s.verified.verify(ctx, root, base, file); err != nil {
-			return err
-		}
+		items = append(items, legacyMember{name: name, dest: dest, stamp: s.files[dest], crc: f.CRC32})
+	}
+	if err := s.verifyLegacyMembers(ctx, root, items); err != nil {
+		return err
 	}
 	if s.record.Receipt != nil && s.record.Receipt.Ownership != "" {
 		// The committed proof digest authenticates the exact set. An unrelated
@@ -414,7 +426,8 @@ func checkZipBounds(ctx context.Context, r io.ReaderAt, size int64, z *zip.Reade
 			return err
 		}
 		n := int(le.Uint16(header[26:]))
-		data := next + 30 + int64(n) + int64(le.Uint16(header[28:]))
+		extraLen := int(le.Uint16(header[28:]))
+		data := next + 30 + int64(n) + int64(extraLen)
 		f := entries[data]
 		if f == nil || le.Uint32(header) != 0x04034b50 || le.Uint16(header[6:]) != f.Flags || le.Uint16(header[8:]) != f.Method {
 			return zip.ErrFormat
@@ -425,6 +438,25 @@ func checkZipBounds(ctx context.Context, r io.ReaderAt, size int64, z *zip.Reade
 		}
 		if string(name) != f.Name || f.CompressedSize64 > uint64(size) {
 			return zip.ErrFormat
+		}
+		if f.Flags&8 == 0 {
+			crc := le.Uint32(header[14:])
+			comp := uint64(le.Uint32(header[18:]))
+			uncomp := uint64(le.Uint32(header[22:]))
+			if comp == 0xffffffff || uncomp == 0xffffffff {
+				extra, err := read(next+30+int64(n), extraLen)
+				if err != nil {
+					return err
+				}
+				var ok bool
+				uncomp, comp, ok = zip64LocalSizes(extra, uncomp, comp)
+				if !ok {
+					return zip.ErrFormat
+				}
+			}
+			if crc != f.CRC32 || comp != f.CompressedSize64 || uncomp != f.UncompressedSize64 {
+				return zip.ErrFormat
+			}
 		}
 		next = data + int64(f.CompressedSize64)
 		if f.Flags&8 != 0 {
@@ -455,4 +487,145 @@ func checkZipBounds(ctx context.Context, r io.ReaderAt, size int64, z *zip.Reade
 		return fmt.Errorf("inconsistent ZIP boundary: %w", zip.ErrFormat)
 	}
 	return nil
+}
+
+type legacyMember struct {
+	name  string
+	dest  string
+	stamp verifiedVolume
+	crc   uint32
+}
+
+// Single-pass concurrent read of extracted game files: verify CRC32 against
+// the ZIP header and compute MD5 for ownership proof without re-inflating packs.
+func (s *storageCandidate) verifyLegacyMembers(ctx context.Context, root *os.Root, items []legacyMember) error {
+	if len(items) == 0 {
+		return nil
+	}
+	workers := min(runtime.GOMAXPROCS(0), 4, len(items))
+	if workers < 1 {
+		workers = 1
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make([]verifiedVolume, len(items))
+	var next atomic.Int64
+	var errMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 256*1024)
+			for {
+				if workCtx.Err() != nil {
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(items) {
+					return
+				}
+				verified, err := verifyLegacyMember(workCtx, root, items[i], buf)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					errMu.Unlock()
+					return
+				}
+				results[i] = verified
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for i, item := range items {
+		s.verified[item.name] = results[i]
+	}
+	return nil
+}
+
+func verifyLegacyMember(ctx context.Context, root *os.Root, item legacyMember, buf []byte) (verifiedVolume, error) {
+	f, err := root.OpenFile(item.dest, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return verifiedVolume{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return verifiedVolume{}, err
+	}
+	if !singleRegular(info) || identifyVolume(info, "") != item.stamp {
+		return verifiedVolume{}, ErrStorageChanged
+	}
+	crc := crc32.NewIEEE()
+	sum := md5.New()
+	n, err := io.CopyBuffer(io.MultiWriter(crc, sum), &contextReader{ctx: ctx, r: f}, buf)
+	if err != nil {
+		return verifiedVolume{}, err
+	}
+	if n != item.stamp.Size {
+		return verifiedVolume{}, ErrStorageChanged
+	}
+	if crc.Sum32() != item.crc {
+		return verifiedVolume{}, fmt.Errorf("%s: %w (CRC32)", item.name, ErrChecksum)
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return verifiedVolume{}, err
+	}
+	if !singleRegular(after) || identifyVolume(after, "") != item.stamp {
+		return verifiedVolume{}, ErrStorageChanged
+	}
+	return identifyVolume(after, hex.EncodeToString(sum.Sum(nil))), nil
+}
+
+func zip64LocalSizes(extra []byte, uncomp, comp uint64) (uint64, uint64, bool) {
+	const mask = 0xffffffff
+	needUncomp, needComp := uncomp == mask, comp == mask
+	le := binary.LittleEndian
+	for len(extra) >= 4 {
+		tag, n := le.Uint16(extra), le.Uint16(extra[2:])
+		extra = extra[4:]
+		if int(n) > len(extra) {
+			return 0, 0, false
+		}
+		body := extra[:n]
+		extra = extra[n:]
+		if tag != 0x0001 {
+			continue
+		}
+		switch {
+		case needUncomp && needComp:
+			if len(body) < 16 {
+				return 0, 0, false
+			}
+			return le.Uint64(body), le.Uint64(body[8:]), true
+		case needUncomp:
+			if len(body) < 8 || len(body) >= 16 && le.Uint64(body[8:]) != comp {
+				return 0, 0, false
+			}
+			return le.Uint64(body), comp, true
+		case needComp:
+			if len(body) >= 16 {
+				if le.Uint64(body) != uncomp {
+					return 0, 0, false
+				}
+				return uncomp, le.Uint64(body[8:]), true
+			}
+			if len(body) >= 8 {
+				return uncomp, le.Uint64(body), true
+			}
+			return 0, 0, false
+		}
+	}
+	return 0, 0, false
 }

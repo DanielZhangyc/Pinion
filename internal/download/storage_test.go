@@ -59,8 +59,8 @@ func retainedInstall(t *testing.T, m *Manager, game GameID, legacy bool) (*os.Ro
 }
 
 type maintenanceOutcome struct {
-	Removed int
-	Err     error
+	CacheCleanupResult
+	Err error
 }
 
 func maintain(t *testing.T, m *Manager, game GameID) maintenanceOutcome {
@@ -69,8 +69,8 @@ func maintain(t *testing.T, m *Manager, game GameID) maintenanceOutcome {
 	if err != nil {
 		return maintenanceOutcome{Err: err}
 	}
-	n, err := m.MaintainCache(t.Context(), r)
-	return maintenanceOutcome{n, err}
+	res, err := m.MaintainCache(t.Context(), r)
+	return maintenanceOutcome{res, err}
 }
 
 // Capture the same evidence as maintenance before a filesystem change.
@@ -232,9 +232,9 @@ func TestStorageCancelAfterRemoval(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			n, err := m.MaintainCache(cancelAfterRemoval{ctx, cancel, root, first}, record)
-			if n != 1 || !errors.Is(err, tc.wantErr) {
-				t.Fatalf("cleanup: %d %v", n, err)
+			res, err := m.MaintainCache(cancelAfterRemoval{ctx, cancel, root, first}, record)
+			if res.Removed != 1 || res.FreedBytes != plan.Packs[0].Size || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("cleanup: %+v %v", res, err)
 			}
 			requireGone(t, root, first)
 			if tc.remaining != 0 {

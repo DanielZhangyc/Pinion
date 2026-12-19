@@ -94,8 +94,8 @@ func testCacheBlockedCurrent(t *testing.T, phase string) {
 	release := protectPack(t, root, packName(active, 0))
 	current, err := m.Install(t.Context(), p, nil)
 	requireOK(t, err)
-	if n, err := m.MaintainCache(t.Context(), stale); n != 0 || !errors.Is(err, ErrStorageChanged) {
-		t.Fatalf("stale activation removed %d: %v", n, err)
+	if res, err := m.MaintainCache(t.Context(), stale); res.Removed != 0 || res.FreedBytes != 0 || !errors.Is(err, ErrStorageChanged) {
+		t.Fatalf("stale activation removed %+v: %v", res, err)
 	}
 	want := syscall.EPERM
 	if phase == "read" {
@@ -104,16 +104,16 @@ func testCacheBlockedCurrent(t *testing.T, phase string) {
 		// from an unreadable individual volume. It must stop both groups.
 		name := path.Join(active, "completed.json")
 		requireOK(t, root.Chmod(name, 0))
-		if n, err := m.MaintainCache(t.Context(), current); n != 0 || !errors.Is(err, syscall.EACCES) || !errors.Is(err, ErrStorageChanged) {
-			t.Fatalf("unverified active pointer removed %d: %v", n, err)
+		if res, err := m.MaintainCache(t.Context(), current); res.Removed != 0 || res.FreedBytes != 0 || !errors.Is(err, syscall.EACCES) || !errors.Is(err, ErrStorageChanged) {
+			t.Fatalf("unverified active pointer removed %+v: %v", res, err)
 		}
 		requireOK(t, root.Chmod(name, 0600))
 		requireOK(t, root.Chmod(packName(active, 0), 0))
 		want = syscall.EACCES
 	}
-	n, err := m.MaintainCache(t.Context(), current)
-	if n != 2 || !errors.Is(err, want) {
-		t.Fatalf("independent history removed %d: %v", n, err)
+	res, err := m.MaintainCache(t.Context(), current)
+	if res.Removed != 2 || res.FreedBytes <= 0 || !errors.Is(err, want) {
+		t.Fatalf("independent history removed %+v: %v", res, err)
 	}
 	for i := range 2 {
 		requireGone(t, root, packName(first, i))
@@ -181,8 +181,8 @@ func TestCacheInterruptedSwitch(t *testing.T) {
 			channel, candidate := cacheCandidate(t, m, Endfield)
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if n, err := candidate.clean(ctx, channel); n != 0 || !errors.Is(err, context.Canceled) {
-				t.Fatal(n, err)
+			if res, err := candidate.clean(ctx, channel); res.Removed != 0 || !errors.Is(err, context.Canceled) {
+				t.Fatal(res, err)
 			}
 			requireOK(t, syscall.Flock(int(channel.lock.Fd()), syscall.LOCK_UN))
 			requireGone(t, root, path.Join(base, ownershipFile))

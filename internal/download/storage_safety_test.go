@@ -59,9 +59,9 @@ func TestStorageChanges(t *testing.T) {
 			case "hard-link":
 				requireOK(t, root.Link(name, name+".alias"))
 			}
-			n, err := s.clean(t.Context(), c)
-			if !errors.Is(err, ErrStorageChanged) || n != 0 {
-				t.Fatalf("%d %v", n, err)
+			res, err := s.clean(t.Context(), c)
+			if !errors.Is(err, ErrStorageChanged) || res.Removed != 0 || res.FreedBytes != 0 {
+				t.Fatalf("%+v %v", res, err)
 			}
 			for i := range 2 {
 				_, err := root.Stat(packName(base, i))

@@ -58,11 +58,17 @@ func TestMaintenance(t *testing.T) {
 
 func TestCacheForeground(t *testing.T) {
 	runControllerTest(t, func(t *testing.T, window *mygo.Window, art *app.Artwork) {
-		for scenario, action := range map[string]string{"light-small": "repair", "dark-small": "reset", "switch": "resolve"} {
-			t.Run(action, func(t *testing.T) {
-				v := newStorageView(t, window, art, scenario, 860, 560, false)
+		for _, tc := range []struct{ scenario, action string }{
+			{"light-small", "repair"}, {"dark-small", "reset"}, {"switch", "resolve"}, {"light-large", "order"},
+		} {
+			t.Run(tc.action, func(t *testing.T) {
+				v := newStorageView(t, window, art, tc.scenario, 860, 560, false)
 				v.d.choosing = false
-				v.foregroundPriority(t, action)
+				if tc.action == "order" {
+					v.orderCache(t)
+					return
+				}
+				v.foregroundPriority(t, tc.action)
 			})
 		}
 	})
@@ -144,6 +150,41 @@ func (v *storageView) discoverCache(t *testing.T) {
 	if _, err := os.Stat(cachePack(dir, download.Arknights)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("not cleaned after launch ended", err)
 	}
+}
+
+func (v *storageView) orderCache(t *testing.T) {
+	d := v.d
+	// Mark Bilibili done and inflate Arknights's pending cache hint above
+	// Endfield so the smaller channel is scheduled first despite launchGames order.
+	d.jobs[string(download.ArknightsBilibili)].cache.done = true
+	extra := filepath.Join(filepath.Dir(cachePack(d.directory, download.Arknights)), "package.zip.003")
+	storageOK(t, os.WriteFile(extra, make([]byte, 4096), 0600))
+	mgr := download.New(d.directory)
+	_, arkBytes := mgr.PendingCacheHint(d.jobs[string(download.Arknights)].installed)
+	_, endBytes := mgr.PendingCacheHint(d.jobs[string(download.Endfield)].installed)
+	if endBytes <= 0 || endBytes >= arkBytes {
+		t.Fatalf("expected endfield (%d) < arknights (%d)", endBytes, arkBytes)
+	}
+	var first string
+	mygo.RunOnMain(func() {
+		d.maintainCaches(time.Now())
+		if d.maintenance != nil {
+			first = d.maintenance.game
+		}
+	})
+	if first != string(download.Endfield) {
+		t.Fatalf("expected smaller channel endfield first, got %q", first)
+	}
+	v.awaitController(t, func() bool {
+		return d.maintenance == nil && d.jobs[string(download.Endfield)].cache.done && d.jobs[string(download.Arknights)].cache.done
+	})
+	for _, id := range []download.GameID{download.Endfield, download.Arknights} {
+		if _, err := os.Stat(cachePack(d.directory, id)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s pack not cleaned: %v", id, err)
+		}
+	}
+	_, err := os.Stat(extra)
+	storageOK(t, err)
 }
 
 func (v *storageView) pendingCache(t *testing.T) {
