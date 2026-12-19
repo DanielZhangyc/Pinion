@@ -17,14 +17,28 @@ func (d *downloads) storage(snapshot *download.StorageSnapshot, games []download
 	directory, generation := d.directory, d.generation
 	// An accepted update may still be resolving its plan without the install lock.
 	var busy []download.GameID
-	warnings := make(map[download.GameID]uint64)
+	clearWarning := make(map[download.GameID]func())
 	for key, job := range d.jobs {
 		game := download.GameID(key)
 		if job.cancel != nil || d.screen.GameBusy(key) {
 			busy = append(busy, game)
 		}
-		if snapshot != nil && job.state.CleanupWarning != "" && job.state.Version == snapshot.Channels[game].Version {
-			warnings[game] = job.token
+		if directory == "" || job.state.CleanupWarning == "" {
+			continue
+		}
+		token, version := job.token, job.state.Version
+		if snapshot != nil && snapshot.Channels[game].Volumes > 0 && snapshot.Channels[game].Version != version {
+			continue
+		}
+		// Run only on the UI thread, against the installation that raised the warning.
+		clearWarning[game] = func() {
+			if d.generation != generation || d.jobs[key] != job || job.token != token {
+				return
+			}
+			if job.state.Version == version && job.state.CleanupWarning != "" {
+				job.state.CleanupWarning = ""
+				d.screen.SetDownload(key, job.state)
+			}
 		}
 	}
 	go func() {
@@ -49,15 +63,9 @@ func (d *downloads) storage(snapshot *download.StorageSnapshot, games []download
 				// Keep both lock conflicts unavailable until a fresh scan.
 				busy = append(busy, game)
 			}
-			if token, ok := warnings[game]; ok && result.Err == nil && result.Remaining == 0 {
+			if clear := clearWarning[game]; clear != nil && result.Err == nil && result.Remaining == 0 {
 				// A committed deletion outlives the panel, but not a new installation.
-				d.update(func() {
-					job := d.jobs[string(game)]
-					if d.generation == generation && job.token == token {
-						job.state.CleanupWarning = ""
-						d.screen.SetDownload(string(game), job.state)
-					}
-				})
+				d.update(clear)
 			}
 		}
 		if ctx.Err() != nil {
@@ -75,6 +83,13 @@ func (d *downloads) storage(snapshot *download.StorageSnapshot, games []download
 			}
 			if err != nil {
 				log.Printf("scan storage: %v", err)
+			} else {
+				// A moved or replaced last volume leaves no candidate version.
+				for game, clear := range clearWarning {
+					if usage := next.Channels[game]; usage.Err == nil && usage.Volumes == 0 {
+						clear()
+					}
+				}
 			}
 			d.screen.SetStorage(next, results)
 		})
