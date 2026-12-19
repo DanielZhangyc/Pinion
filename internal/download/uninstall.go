@@ -242,7 +242,8 @@ func (p *uninstallPlan) collect(ctx context.Context, c *storageChannel, active R
 			// An interrupted first maintenance pass left evidence of
 			// activation only. Require the original archive proof as well.
 			if err := recoverUninstallProof(ctx, c, old); err != nil {
-				if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrStorageChanged) || errors.Is(err, ErrUninstallUnsafe) {
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrStorageChanged) ||
+					errors.Is(err, ErrChecksum) || errors.Is(err, ErrUninstallUnsafe) {
 					return nil
 				}
 				return err
@@ -740,12 +741,16 @@ func (v uninstallVersion) protectRemaining(ctx context.Context, root *os.Root, j
 					}
 				}
 			}
-			err := publishEvidence(root, base, retainedFile, nil)
-			if errors.Is(err, os.ErrExist) {
-				return nil
-			}
-			return err
+			return markRetained(root, base)
 		}
 	}
 	return nil
+}
+
+func markRetained(root *os.Root, base string) error {
+	err := publishEvidence(root, base, retainedFile, nil)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	return err
 }

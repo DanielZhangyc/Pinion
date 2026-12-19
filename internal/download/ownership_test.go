@@ -57,11 +57,18 @@ func TestOwnershipNew(t *testing.T) {
 }
 
 func TestOwnershipBlocked(t *testing.T) {
+	t.Run("current", func(t *testing.T) { testOwnershipBlocked(t, false) })
+	t.Run("after-update", func(t *testing.T) { testOwnershipBlocked(t, true) })
+}
+
+func testOwnershipBlocked(t *testing.T, update bool) {
 	m := storageManager(t)
 	root := installationRoot(t, m, Endfield)
 	p, base := localPlan(t, root, Endfield, "1.0")
 	name := path.Join(base, proofName)
 	requireOK(t, root.WriteFile(name, []byte("mine"), 0600))
+	foreign, err := root.Lstat(name)
+	requireOK(t, err)
 	r, err := m.Install(t.Context(), p, nil)
 	requireOK(t, err)
 	_, err = New(m.root).LoadRecord(Endfield)
@@ -73,12 +80,33 @@ func TestOwnershipBlocked(t *testing.T) {
 	for i, pack := range p.Packs {
 		requireOK(t, verifyFile(t.Context(), root, packName(base, i), pack.Size, pack.MD5))
 	}
-	requireOK(t, root.Remove(name))
+	if update {
+		next, _ := localPlan(t, root, Endfield, "2.0")
+		installed, err := New(m.root).Install(t.Context(), next, nil)
+		requireOK(t, err)
+		if installed.ManifestMD5 != next.ManifestMD5 {
+			t.Fatal("failed to update with a blocked previous proof")
+		}
+		if result := maintain(t, New(m.root), Endfield); result.Removed != 0 || result.Err != nil {
+			t.Fatal(result)
+		}
+		requireBytes(t, root, name, "mine")
+		for i, pack := range p.Packs {
+			requireOK(t, verifyFile(t.Context(), root, packName(base, i), pack.Size, pack.MD5))
+		}
+	}
+	requireOK(t, root.Rename(name, "saved-proof"))
 	result := maintain(t, New(m.root), Endfield)
 	if result.Err != nil || result.Removed != 2 {
 		t.Fatal(result)
 	}
 	requireProof(t, root, base, "Endfield.exe", "config.ini")
+	requireBytes(t, root, "saved-proof", "mine")
+	after, err := root.Lstat("saved-proof")
+	requireOK(t, err)
+	if !os.SameFile(foreign, after) {
+		t.Fatal("replaced the foreign proof file")
+	}
 }
 
 func TestOwnershipLegacy(t *testing.T) {

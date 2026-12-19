@@ -102,13 +102,43 @@ func testCacheBlockedCurrent(t *testing.T, phase string) {
 	}
 }
 
+func TestCacheMissingVersionRollback(t *testing.T) {
+	m := storageManager(t)
+	root, base := retainedInstall(t, m, Arknights, true)
+	requireOK(t, root.Remove(path.Join(base, ownershipFile)))
+	requireOK(t, root.Remove(path.Join(base, "completed.json")))
+	config := path.Join(base, "game/config.ini")
+	requireOK(t, root.WriteFile(config, []byte("personal"), 0600))
+	b, _ := stageUninstallPlan(t, root, "1.0", "1.1")
+	_, err := m.Install(t.Context(), b, nil)
+	requireOK(t, err)
+	// Returning to A may use a fresh directory, never the unproven
+	// original as an interrupted extraction target.
+	src := installationRoot(t, storageManager(t), Arknights)
+	a, _ := localPlan(t, src, Arknights, "1.0")
+	dest, err := prepareVersion(root, a)
+	requireOK(t, err)
+	for i, pack := range a.Packs {
+		requireOK(t, verifyFile(t.Context(), root, packName(base, i), pack.Size, pack.MD5))
+	}
+	if dest != base {
+		a, _ = stageUninstallPlan(t, root, "1.0", "1.0")
+	}
+	_, err = New(m.root).Install(t.Context(), a, nil)
+	requireOK(t, err)
+	requireBytes(t, root, config, "personal")
+	for i, pack := range a.Packs {
+		requireOK(t, verifyFile(t.Context(), root, packName(base, i), pack.Size, pack.MD5))
+	}
+}
+
 func TestCacheInterruptedSwitch(t *testing.T) {
-	for _, kind := range []string{"patch", "full", "replaced", "no-activation", "missing-version", "directory", "uninstall"} {
+	for _, kind := range []string{"patch", "full", "replaced", "no-activation", "missing-version", "missing-version-retry", "directory", "uninstall", "modified-config"} {
 		t.Run(kind, func(t *testing.T) {
 			m := storageManager(t)
 			var root *os.Root
 			var base, cache string
-			if kind == "full" {
+			if kind == "full" || kind == "modified-config" {
 				root, base = retainedInstall(t, m, Endfield, true)
 				cache = base
 			} else {
@@ -132,7 +162,8 @@ func TestCacheInterruptedSwitch(t *testing.T) {
 			requireOK(t, syscall.Flock(int(channel.lock.Fd()), syscall.LOCK_UN))
 			requireGone(t, root, path.Join(base, ownershipFile))
 			requireGone(t, root, path.Join(base, legacyReceiptFile))
-			if kind == "missing-version" {
+			missingVersion := kind == "missing-version" || kind == "missing-version-retry"
+			if missingVersion {
 				requireOK(t, root.Remove(path.Join(base, "completed.json")))
 			}
 			b, other := localPlan(t, root, Endfield, "2.1")
@@ -140,14 +171,45 @@ func TestCacheInterruptedSwitch(t *testing.T) {
 			qualified, err := prepareVersion(root, b)
 			requireOK(t, err)
 			requireOK(t, root.Rename(path.Join(other, "cache"), path.Join(qualified, "cache")))
+			if kind == "missing-version-retry" {
+				requireOK(t, root.Mkdir("completed.json.tmp", 0700))
+				if _, err := m.Install(t.Context(), b, nil); err == nil {
+					t.Fatal("expected failed root switch")
+				}
+				requireOK(t, root.Remove("completed.json.tmp"))
+				stillActive, err := New(m.root).LoadRecord(Endfield)
+				requireOK(t, err)
+				if stillActive.ManifestMD5 != a.ManifestMD5 {
+					t.Fatal("failed switch replaced the active installation")
+				}
+				requireGone(t, root, path.Join(base, "completed.json"))
+				_, err = root.Lstat(path.Join(qualified, "completed.json"))
+				requireOK(t, err)
+			}
 			active, err := New(m.root).Install(t.Context(), b, nil)
 			requireOK(t, err)
+			if active.ManifestMD5 != b.ManifestMD5 {
+				t.Fatal("update did not activate the new manifest")
+			}
 			first, second := packName(cache, 0), packName(cache, 1)
 			data, err := root.ReadFile(first)
 			requireOK(t, err)
 			tail, err := root.ReadFile(second)
 			requireOK(t, err)
 			switch kind {
+			case "modified-config":
+				config := path.Join(base, "game/config.ini")
+				requireBytes(t, root, config, "settings")
+				requireOK(t, root.WriteFile(config, []byte("personal"), 0600))
+				requireOK(t, New(m.root).Uninstall(t.Context(), active))
+				requireGone(t, root, "completed.json")
+				requireGone(t, root, path.Join(qualified, "game/Endfield.exe"))
+				requireBytes(t, root, config, "personal")
+				requireBytes(t, root, first, string(data))
+				requireBytes(t, root, second, string(tail))
+				requireBytes(t, root, path.Join(base, "game/Endfield.exe"), "endfield 1.0")
+				requireGone(t, root, path.Join(base, ownershipFile))
+				return
 			case "replaced":
 				requireOK(t, root.WriteFile("incoming", data, 0600))
 				requireOK(t, root.Rename("incoming", first))
@@ -170,9 +232,24 @@ func TestCacheInterruptedSwitch(t *testing.T) {
 				return
 			}
 			result := maintain(t, New(m.root), Endfield)
-			if kind == "no-activation" || kind == "replaced" || kind == "missing-version" || kind == "directory" {
-				if result.Removed != 0 {
-					t.Fatal(result)
+			if kind == "no-activation" || kind == "replaced" || missingVersion || kind == "directory" {
+				// The successful root retry left B's own volumes for
+				// maintenance. They must be the only ones removed.
+				want := 0
+				if kind == "missing-version-retry" {
+					want = len(b.Packs)
+					for i := range b.Packs {
+						requireGone(t, root, packName(qualified, i))
+					}
+				}
+				if result.Removed != want {
+					t.Errorf("removed %d, want %d: %v", result.Removed, want, result.Err)
+				}
+				if missingVersion {
+					requireOK(t, result.Err)
+					requireGone(t, root, path.Join(base, "completed.json"))
+					requireOK(t, New(m.root).Uninstall(t.Context(), active))
+					requireGone(t, root, path.Join(qualified, "game/Endfield.exe"))
 				}
 				requireBytes(t, root, first, string(data))
 				requireBytes(t, root, second, string(tail))

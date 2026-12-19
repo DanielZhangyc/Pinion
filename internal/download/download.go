@@ -634,27 +634,32 @@ func (m *Manager) Install(ctx context.Context, plan Plan, report func(Progress))
 		return installed, nil
 	}
 	if err == nil {
-		// Remember that this directory was completed before moving the current
-		// pointer. A future publisher rollback must not repair it in place.
-		previous := previousInstallation{Record: installed}
 		base := recordBase(installed)
-		proof, proofErr := gr.Lstat(path.Join(base, ownershipFile))
-		if installed.Receipt == nil || installed.Receipt.Ownership == "" || proofErr != nil || !singleRegular(proof) {
-			// The foreground update may have interrupted the first archive
-			// check. Record activation only, without reading packs here.
-			if checkVersionRecord(gr, installed) == nil {
+		if check := checkVersionRecord(gr, installed); errors.Is(check, os.ErrNotExist) {
+			// Never manufacture a second completion record from the root
+			// pointer. A rollback must also avoid extracting over these files.
+			if err := markRetained(gr, base); err != nil {
+				return record, err
+			}
+		} else if check != nil {
+			return record, check
+		} else {
+			previous := previousInstallation{Record: installed}
+			// A foreign file can block publication of the expected proof.
+			// Preserve activation separately without touching the proof path.
+			if _, proofErr := loadOwnership(gr, installed); proofErr != nil {
 				previous.Activation, err = activationDigest(gr, installed)
 				if err != nil {
 					return record, err
 				}
 			}
-		}
-		data, err := json.MarshalIndent(previous, "", "  ")
-		if err != nil {
-			return record, err
-		}
-		if err := atomicWrite(gr, path.Join(base, "completed.json"), data); err != nil {
-			return record, err
+			data, err := json.MarshalIndent(previous, "", "  ")
+			if err != nil {
+				return record, err
+			}
+			if err := atomicWrite(gr, path.Join(base, "completed.json"), data); err != nil {
+				return record, err
+			}
 		}
 	}
 	base, err := prepareVersion(gr, plan)
