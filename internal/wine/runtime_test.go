@@ -1,6 +1,7 @@
 package wine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,85 @@ import (
 	"syscall"
 	"testing"
 )
+
+func installInspector(t *testing.T, r Runtime, script string) {
+	t.Helper()
+	dir := filepath.Join(r.Root, "libexec")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "gst-inspect-1.0"), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrepareGStreamerRegistry(t *testing.T) {
+	r, prefix := readyPrefix(t, "dxmt", "y")
+	registry := filepath.Join(prefix, ".gryph-gstreamer-registry-x86_64.bin")
+	const script = `echo "$# $*"
+echo "$WINEPREFIX"
+echo "$GST_PLUGIN_SCANNER_1_0"
+echo "$GST_PLUGIN_PATH_1_0"
+printf '\000%s/plugin.dylib\000' "$GST_PLUGIN_SYSTEM_PATH_1_0" > "$GST_REGISTRY_1_0"
+`
+	prepare := func(warm bool) {
+		t.Helper()
+		var output strings.Builder
+		if err := r.Prepare(t.Context(), prefix, LaunchOptions{Backend: "dxmt"}, &output); err != nil {
+			t.Fatal(err)
+		}
+		plugins := filepath.Join(r.Root, "lib", "gstreamer-1.0")
+		want := ""
+		if warm {
+			want = "2 --gst-disable-registry-fork --version\n" + prefix + "\n" + r.Root + "/libexec/gst-plugin-scanner\n" + plugins + "\n"
+		}
+		if output.String() != want || prefixFile(t, prefix, filepath.Base(registry)) != "\x00"+plugins+"/plugin.dylib\x00" {
+			t.Fatalf("unexpected inspector output %q or registry for %s", output.String(), plugins)
+		}
+	}
+	installInspector(t, r, script)
+	prepare(true)
+	prepare(false)
+	r.Root = t.TempDir()
+	installInspector(t, r, script)
+	prepare(true)
+	if err := os.Truncate(registry, 0); err != nil {
+		t.Fatal(err)
+	}
+	prepare(true)
+}
+
+func TestPrepareGStreamerFailure(t *testing.T) {
+	r, prefix := readyPrefix(t, "dxmt", "y")
+	check := func(want string) {
+		t.Helper()
+		var output strings.Builder
+		if err := r.Prepare(t.Context(), prefix, LaunchOptions{Backend: "dxmt"}, &output); err != nil || !strings.Contains(output.String(), want) {
+			t.Fatalf("expected logged %q, got %q, err = %v", want, output.String(), err)
+		}
+	}
+	check("gst-inspect-1.0")
+	installInspector(t, r, "exit 7")
+	check("exit status 7")
+}
+
+type cancelOnOutput struct{ cancel context.CancelFunc }
+
+func (w cancelOnOutput) Write(p []byte) (int, error) {
+	w.cancel()
+	return len(p), nil
+}
+
+func TestPrepareGStreamerCancellation(t *testing.T) {
+	r, prefix := readyPrefix(t, "dxmt", "y")
+	installInspector(t, r, "echo started\nwhile :; do :; done")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := r.Prepare(ctx, prefix, LaunchOptions{Backend: "dxmt"}, &cancelOnOutput{cancel})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+}
 
 func readyPrefix(t *testing.T, backend, retina string) (Runtime, string) {
 	t.Helper()

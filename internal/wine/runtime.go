@@ -2,6 +2,7 @@
 package wine
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -228,6 +230,14 @@ func (r Runtime) environment(prefix string, opts LaunchOptions) ([]string, error
 	return env, nil
 }
 
+func (r Runtime) gstPlugins() string {
+	return filepath.Join(r.Root, "lib", "gstreamer-1.0")
+}
+
+func gstRegistry(prefix string) string {
+	return filepath.Join(prefix, ".gryph-gstreamer-registry-x86_64.bin")
+}
+
 func (r Runtime) baseEnvironment(prefix, debug string) []string {
 	var env []string
 	for _, entry := range os.Environ() {
@@ -250,10 +260,10 @@ func (r Runtime) baseEnvironment(prefix, debug string) []string {
 		"WINESERVER="+filepath.Join(r.Root, "bin", "wineserver"),
 		"WINEDLLPATH="+filepath.Join(r.Root, "lib", "wine"),
 		"DYLD_FALLBACK_LIBRARY_PATH="+filepath.Join(r.Root, "lib")+":"+filepath.Join(r.Root, "lib", "wine", "x86_64-unix")+":/usr/lib",
-		"GST_PLUGIN_SYSTEM_PATH_1_0="+filepath.Join(r.Root, "lib", "gstreamer-1.0"),
-		"GST_PLUGIN_PATH_1_0="+filepath.Join(r.Root, "lib", "gstreamer-1.0"),
+		"GST_PLUGIN_SYSTEM_PATH_1_0="+r.gstPlugins(),
+		"GST_PLUGIN_PATH_1_0="+r.gstPlugins(),
 		"GST_PLUGIN_SCANNER_1_0="+filepath.Join(r.Root, "libexec", "gst-plugin-scanner"),
-		"GST_REGISTRY_1_0="+filepath.Join(prefix, ".gryph-gstreamer-registry-x86_64.bin"),
+		"GST_REGISTRY_1_0="+gstRegistry(prefix),
 		"WINEMSYNC=1", "ROSETTA_ADVERTISE_AVX=1", "WINEDEBUG="+debug,
 	)
 }
@@ -373,7 +383,30 @@ func (r Runtime) Prepare(ctx context.Context, prefix string, opts LaunchOptions,
 			return err
 		}
 	}
-	return r.prepareLocked(ctx, prefix, opts, output, &configured, newPrefix)
+	if err := r.prepareLocked(ctx, prefix, opts, output, &configured, newPrefix); err != nil {
+		return err
+	}
+	return r.warmGStreamer(ctx, prefix, output)
+}
+
+func (r Runtime) warmGStreamer(ctx context.Context, prefix string, output io.Writer) error {
+	data, err := os.ReadFile(gstRegistry(prefix))
+	if err == nil && bytes.Contains(data, []byte(r.gstPlugins())) {
+		return ctx.Err()
+	}
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		cmd := exec.CommandContext(ctx, filepath.Join(r.Root, "libexec", "gst-inspect-1.0"), "--gst-disable-registry-fork", "--version")
+		cmd.Env, cmd.Stdout, cmd.Stderr = r.baseEnvironment(prefix, wineDebugChannels), output, output
+		err = cmd.Run()
+	}
+	if err != nil && ctx.Err() == nil {
+		logger := log.Default()
+		if output != nil {
+			logger = log.New(output, "", 0)
+		}
+		logger.Printf("GStreamer registry warmup: %v", err)
+	}
+	return ctx.Err()
 }
 
 func (r Runtime) prepareLocked(ctx context.Context, prefix string, opts LaunchOptions, output io.Writer, configured *prefixProfile, newPrefix bool) error {
